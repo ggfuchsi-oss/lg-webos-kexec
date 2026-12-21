@@ -1,0 +1,1592 @@
+--- a/arch/arm64/kernel/module.c
++++ b/arch/arm64/kernel/module.c
+@@ -89,7 +89,16 @@
+ 
+ static int reloc_data(enum aarch64_reloc_op op, void *place, u64 val, int len)
+ {
+-	u64 imm_mask = (1 << len) - 1;
++	/*
++	 * task 306: `1 << len` with len == 32 (or 64) is undefined behaviour on
++	 * a 32-bit int.  AArch64 LSLV defines a shift >= datasize as producing
++	 * 0, so imm_mask came out as ~0ULL, the check below then kept only bit
++	 * 63, and EVERY negative R_AARCH64_PREL32 was reported as an overflow.
++	 * That is why wlan_mt7668.ko never loaded: its very first __bug_table
++	 * relocation has a displacement of -54648, which fits in s32 with room
++	 * to spare.  Use 1ULL and special-case len == 64.
++	 */
++	u64 imm_mask = (len >= 64) ? ~0ULL : ((1ULL << len) - 1);
+ 	s64 sval = do_reloc(op, place, val);
+ 
+ 	switch (len) {
+@@ -118,7 +127,13 @@
+ 	 * len bits (i.e the bottom len bits are not sign-extended and
+ 	 * the top bits are not all zero).
+ 	 */
+-	if ((u64)(sval + 1) > 2)
++	/*
++	 * After the shift a value that fits in `len` bits is 0 (non-negative)
++	 * or -1 (negative).  Anything else -- including the +1 that the old
++	 * `> 2` bound let through, which is "positive but bit len-1 set" --
++	 * is a genuine overflow.
++	 */
++	if ((u64)(sval + 1) > 1)
+ 		return -ERANGE;
+ 
+ 	return 0;
+@@ -420,6 +435,11 @@
+ overflow:
+ 	pr_err("module %s: overflow in relocation type %d val %Lx\n",
+ 	       me->name, (int)ELF64_R_TYPE(rel[i].r_info), val);
++	/* task 306 diag: which section owns the place, and is it rebased? */
++	pr_err("module %s: diag relsec=%u sh_info=%u sh_addr=%Lx r_offset=%Lx loc=%Lx\n",
++	       me->name, relsec, sechdrs[relsec].sh_info,
++	       (u64)sechdrs[sechdrs[relsec].sh_info].sh_addr,
++	       (u64)rel[i].r_offset, (u64)(unsigned long)loc);
+ 	return -ENOEXEC;
+ }
+ 
+--- a/arch/arm64/kernel/traps.c
++++ b/arch/arm64/kernel/traps.c
+@@ -251,7 +251,50 @@
+ 		 * panic_on_oops=0, and this tree's cmdline does not set it - would
+ 		 * otherwise leave no trace on the stick at all. */
+ 		extern void rex_sticklog_died(const char *what, u8 kind);
+-		rex_sticklog_died(str, 7 /* REX_SL_K_DIE */);
++		{
++			/* v94: carry the fault PC in the record itself.
++			 * v93 wrote no DIE record at all, so the only copy of
++			 * the faulting address was a photo of the panel; a
++			 * second oops somewhere else would have been invisible.
++			 * 16-byte name field -> "die" + 8 hex = 11 chars. */
++			char dname[16];
++
++			snprintf(dname, sizeof(dname), "die%08x",
++				 (unsigned int)(regs ? regs->pc : 0));
++			rex_sticklog_died(dname, 7 /* REX_SL_K_DIE */);
++		}
++		{
++			/* v99: the crash map. v93, v98 and v98-rmmod all died at
++			 * the same PC inside __call_rcu, which has thousands of
++			 * callers, so the PC alone names nobody. Queue the LR,
++			 * up to 4 return addresses from the frame-pointer chain,
++			 * and the task name, as extra DIE records right after
++			 * the PC record. Kernel-mode faults only (a user fault
++			 * has no kernel frames worth walking). */
++			extern void rex_sticklog_died_extra(const char *what);
++			char x[16];
++			int k;
++
++			if (regs && !user_mode(regs)) {
++				struct stackframe f;
++
++				snprintf(x, sizeof(x), "lr%08x",
++					 (unsigned int)regs->regs[30]);
++				rex_sticklog_died_extra(x);
++				f.fp = regs->regs[29];
++				f.sp = regs->sp;
++				f.pc = regs->pc;
++				for (k = 1; k <= 4; k++) {
++					if (unwind_frame(&f))
++						break;
++					snprintf(x, sizeof(x), "bt%d%08x", k,
++						 (unsigned int)f.pc);
++					rex_sticklog_died_extra(x);
++				}
++			}
++			snprintf(x, sizeof(x), "c:%.13s", current->comm);
++			rex_sticklog_died_extra(x);
++		}
+ 		for (hold = 0; hold < 25; hold++) {
+ 			c1_diag(0xFF0000FFu, "DIE", str, regs ? regs->pc : 0);
+ 			mdelay(1000);
+--- a/drivers/misc/c1_beacon.c
++++ b/drivers/misc/c1_beacon.c
+@@ -9,6 +9,11 @@
+ // webOS), paints the panel green, and draws the panic text on the panel.
+ // After reboot, host reads the scratch region via devmem to recover the
+ // exact panic message.
++#include <linux/proc_fs.h>
++#include <linux/uaccess.h>
++#include <linux/string.h>
++#include <linux/kernel.h>
++#include <linux/c1_display.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
+ #include <linux/types.h>
+@@ -223,3 +228,53 @@
+     return 0;
+ }
+ late_initcall(c1_beacon_init);
++
++/* rex v104: /proc/rex_screen - userspace paints a full-screen status.
++ * Write "AARRGGBB LINE1|LINE2|..." (hex colour, alpha must be FF on the
++ * OLED). Lines are uppercased and drawn at scale 8 (line 1) / 5 (rest)
++ * on the live raw-ARGB scanout, same path as the DIE screen. */
++static ssize_t rex_screen_write(struct file *f, const char __user *ubuf,
++				size_t len, loff_t *off)
++{
++	char buf[256], *p, *line;
++	volatile u32 *fb = (volatile u32 *)__va(C1_FB_PHYS);
++	unsigned long bg;
++	int y = 60, first = 1;
++	size_t n = min(len, sizeof(buf) - 1);
++
++	if (copy_from_user(buf, ubuf, n))
++		return -EFAULT;
++	buf[n] = 0;
++	p = strim(buf);
++	line = strsep(&p, " ");
++	if (!line || kstrtoul(line, 16, &bg))
++		return -EINVAL;
++	c1_fill(fb, (u32)bg);
++	while (p && (line = strsep(&p, "|")) != NULL) {
++		char *c;
++		for (c = line; *c; c++)
++			if (*c >= 'a' && *c <= 'z')
++				*c -= 32;
++		c1_text(fb, line, 40, y, first ? 8 : 5, 0xFFFFFFFFu);
++		y += first ? 120 : 80;
++		first = 0;
++		if (y > C1_FB_H - 60)
++			break;
++	}
++	__asm__ __volatile__("dsb sy" : : : "memory");
++	pr_info("rex_screen: %s\n", buf);
++	return len;
++}
++
++static const struct file_operations rex_screen_fops = {
++	.owner = THIS_MODULE,
++	.write = rex_screen_write,
++};
++
++static int __init rex_screen_init(void)
++{
++	if (!proc_create("rex_screen", 0200, NULL, &rex_screen_fops))
++		pr_err("rex_screen: proc_create failed\n");
++	return 0;
++}
++late_initcall(rex_screen_init);
+--- a/fs/binfmt_elf.c
++++ b/fs/binfmt_elf.c
+@@ -665,7 +665,6 @@
+ 
+ static int load_elf_binary(struct linux_binprm *bprm)
+ {
+-	crumb_write((volatile void *)0xFE060110, 0xE3000000);
+ 	struct file *interpreter = NULL; /* to shut gcc up */
+  	unsigned long load_addr = 0, load_bias = 0;
+ 	int load_addr_set = 0;
+@@ -708,7 +707,6 @@
+ 		goto out;
+ 
+ 	elf_phdata = load_elf_phdrs(&loc->elf_ex, bprm->file);
+-	crumb_write((volatile void *)0xFE060110, 0xE5000000);  /* program headers read OK */
+ 	if (!elf_phdata)
+ 		goto out;
+ 
+@@ -752,7 +750,6 @@
+ 				goto out_free_interp;
+ 
+ 			interpreter = open_exec(elf_interpreter);
+-			crumb_write((volatile void *)0xFE060110, 0xE9000000);  /* interpreter opened */
+ 			retval = PTR_ERR(interpreter);
+ 			if (IS_ERR(interpreter))
+ 				goto out_free_interp;
+@@ -838,9 +835,7 @@
+ 		goto out_free_dentry;
+ 
+ 	/* Flush all traces of the currently running executable */
+-	crumb_write((volatile void *)0xFE060110, 0xEA000000);  /* about to flush_old_exec -> exec_mmap */
+ 	retval = flush_old_exec(bprm);
+-	crumb_write((volatile void *)0xFE060110, 0xEB000000);  /* flush_old_exec RETURNED (exec_mmap survived) */
+ 	if (retval)
+ 		goto out_free_dentry;
+ 
+@@ -854,7 +849,6 @@
+ 		current->flags |= PF_RANDOMIZE;
+ 
+ 	setup_new_exec(bprm);
+-	crumb_write((volatile void *)0xFE060110, 0xEC000000);  /* setup_new_exec done */
+ 
+ 	/* Do this so that we can load the interpreter, if need be.  We will
+ 	   change some of these later */
+@@ -864,7 +858,6 @@
+ 		goto out_free_dentry;
+ 	
+ 	current->mm->start_stack = bprm->p;
+-	crumb_write((volatile void *)0xFE060110, 0xED000000);  /* setup_arg_pages done */
+ 
+ 	/* Now we do a little grungy work by mmapping the ELF image into
+ 	   the correct location in memory. */
+@@ -975,7 +968,6 @@
+ 			}
+ 		}
+ 
+-		crumb_write((volatile void *)0xFE060110, 0xE7000000u | (i & 0xFF));  /* per-segment elf_map */
+ 		error = elf_map(bprm->file, load_bias + vaddr, elf_ppnt,
+ 				elf_prot, elf_flags, total_size);
+ 		if (BAD_ADDR(error)) {
+@@ -1040,7 +1032,6 @@
+ 	 * up getting placed where the bss needs to go.
+ 	 */
+ 	retval = set_brk(elf_bss, elf_brk);
+-	crumb_write((volatile void *)0xFE060110, 0xE8000000);  /* after final set_brk */
+ 	if (retval)
+ 		goto out_free_dentry;
+ 	if (likely(elf_bss != elf_brk) && unlikely(padzero(elf_bss))) {
+@@ -1135,9 +1126,7 @@
+ 	ELF_PLAT_INIT(regs, reloc_func_desc);
+ #endif
+ 
+-	crumb_write((volatile void *)0xFE060110, 0xE4000000);
+ 	start_thread(regs, elf_entry, bprm->p);
+-	crumb_write((volatile void *)0xFE060110, 0xA5000000);  /* start_thread done, returning to user */
+ 	retval = 0;
+ out:
+ 	kfree(loc);
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -625,10 +625,8 @@
+ 	/*
+ 	 * cover the whole range: [new_start, old_end)
+ 	 */
+-	crumb_write((volatile void *)0xFE060110, 0xF4000000);  /* pre vma_adjust #1 */
+ 	if (vma_adjust(vma, new_start, old_end, vma->vm_pgoff, NULL))
+ 		return -ENOMEM;
+-	crumb_write((volatile void *)0xFE060110, 0xF5000000);  /* vma_adjust #1 OK */
+ 
+ 	/*
+ 	 * move the page tables downwards, on failure we rely on
+@@ -637,12 +635,9 @@
+ 	if (length != move_page_tables(vma, old_start,
+ 				       vma, new_start, length, false))
+ 		return -ENOMEM;
+-	crumb_write((volatile void *)0xFE060110, 0xF6000000);  /* move_page_tables OK */
+ 
+ 	lru_add_drain();
+-	crumb_write((volatile void *)0xFE060110, 0xF7000000);  /* lru_add_drain OK */
+ 	tlb_gather_mmu(&tlb, mm, old_start, old_end);
+-	crumb_write((volatile void *)0xFE060110, 0xF8000000);  /* tlb_gather_mmu OK */
+ 	if (new_end > old_start) {
+ 		/*
+ 		 * when the old and new regions overlap clear from new_end.
+@@ -659,9 +654,7 @@
+ 		free_pgd_range(&tlb, old_start, old_end, new_end,
+ 			vma->vm_next ? vma->vm_next->vm_start : USER_PGTABLES_CEILING);
+ 	}
+-	crumb_write((volatile void *)0xFE060110, 0xF9000000);  /* free_pgd_range OK */
+ 	tlb_finish_mmu(&tlb, old_start, old_end);
+-	crumb_write((volatile void *)0xFE060110, 0xFA000000);  /* tlb_finish_mmu OK */
+ 
+ 	/*
+ 	 * Shrink the vma to just the new range.  Always succeeds.
+@@ -690,6 +683,7 @@
+ 	unsigned long stack_expand;
+ 	unsigned long rlim_stack;
+ 
++
+ #ifdef CONFIG_STACK_GROWSUP
+ 	/* Limit stack size */
+ 	stack_base = rlimit_max(RLIMIT_STACK);
+@@ -741,7 +735,6 @@
+ 	vm_flags |= mm->def_flags;
+ 	vm_flags |= VM_STACK_INCOMPLETE_SETUP;
+ 
+-	crumb_write((volatile void *)0xFE060110, 0xEF000000);  /* about to mprotect_fixup */
+ 	ret = mprotect_fixup(vma, &prev, vma->vm_start, vma->vm_end,
+ 			vm_flags);
+ 	if (ret)
+@@ -750,9 +743,7 @@
+ 
+ 	/* Move stack pages down in memory. */
+ 	if (stack_shift) {
+-		crumb_write((volatile void *)0xFE060110, 0xF0000000);  /* about to shift_arg_pages (move_page_tables) */
+ 		ret = shift_arg_pages(vma, stack_shift);
+-		crumb_write((volatile void *)0xFE060110, 0xF1000000);  /* shift_arg_pages RETURNED */
+ 		if (ret)
+ 			goto out_unlock;
+ 	}
+@@ -779,9 +770,7 @@
+ 		stack_base = vma->vm_start - stack_expand;
+ #endif
+ 	current->mm->start_stack = bprm->p;
+-	crumb_write((volatile void *)0xFE060110, 0xF2000000);  /* about to expand_stack */
+ 	ret = expand_stack(vma, stack_base);
+-	crumb_write((volatile void *)0xFE060110, 0xF3000000);  /* expand_stack done */
+ 	if (ret)
+ 		ret = -EFAULT;
+ 
+@@ -1460,7 +1449,6 @@
+  */
+ int search_binary_handler(struct linux_binprm *bprm)
+ {
+-	crumb_write((volatile void *)0xFE060110, 0xE2000000);
+ 	bool need_retry = IS_ENABLED(CONFIG_MODULES);
+ 	struct linux_binfmt *fmt;
+ 	int retval;
+@@ -1542,7 +1530,6 @@
+ 			      struct user_arg_ptr envp,
+ 			      int flags)
+ {
+-	crumb_write((volatile void *)0xFE060110, 0xE1000000);
+ 	char *pathbuf = NULL;
+ 	struct linux_binprm *bprm;
+ 	struct file *file;
+--- a/include/linux/c1_display.h
++++ b/include/linux/c1_display.h
+@@ -12,7 +12,9 @@
+  *   - pixel = BGRA little-endian bytes [B, G, R, 0xFF]
+  *   - alpha MUST be 0xFF (OLED: alpha 0 = invisible)
+  *   - buffer row 0 = TOP of the screen, NO vertical flip. The font table below
+- *     is the classic Adafruit_GFX encoding with bit6 = top glyph row, so glyph
++ *     is the classic Adafruit_GFX encoding with BIT0 = top glyph row (NOT
++ *     bit6: the 2026-12-20 die screen 'DIE: OOPS' rendered as 'DIE: 00b2'
++ *     because c1_text used 1<<(6-row): P->b, S->2, f->t), so glyph
+  *     row r is drawn at screen row y + r directly.
+  *     (The "row 0 = bottom, flip it" note that used to live here was
+  *     superseded on 2026-09-12 by the live correction in
+@@ -185,7 +187,7 @@
+ 		for (col = 0; col < 5; col++)
+ 			for (row = 0; row < 7; row++) {
+ 				int dx, dy;
+-				if (!(g[col] & (1 << (6 - row)))) continue;
++				if (!(g[col] & (1 << row))) continue;
+ 				for (dy = 0; dy < scale; dy++)
+ 					for (dx = 0; dx < scale; dx++)
+ 						c1_px(fb, cx + col * scale + dx,
+@@ -201,7 +203,13 @@
+ static inline void c1_stage(volatile u32 *fb, u32 stage)
+ {
+ 	static int first;
+-	char hex[12];
++	/* v85 FIX: was char hex[12], but the body below writes "STAGE " (6)
++	 * + "0x" (2) + EIGHT nibbles (8) = 16 chars, then hex[16] = 0. That is
++	 * a 5-byte write past a 12-byte stack buffer on EVERY call, inlined
++	 * into kernel_init - i.e. a stack smash in exactly the function we are
++	 * bisecting. gcc only reported it as -Wstringop-overflow once the v85
++	 * markers made the call sites visible. */
++	char hex[20];
+ 	int i, n = 0, x, y;
+ 	/* clear a 140px strip at the top */
+ 	for (y = 0; y < 140; y++) {
+@@ -237,24 +245,30 @@
+ 	volatile u32 *fb = (volatile u32 *)__va(0x57418000UL);
+ 	char b[96]; int n = 0, i; const char *s;
+ 	c1_fill(fb, bg);
++	/* v96: scale 4 (28 px glyphs) is unreadable from across a room - the
++	 * user reported "white dots" on the v95 die screen. Cap the message at
++	 * 52 chars total: 52 * 36 px advance = 1872 px, which just fits 1920
++	 * at scale 6 (c1_px clips, but clipped text is lost text). Draw the PC
++	 * at scale 8 (19 chars * 48 px = 912 px). The PC is the one datum that
++	 * names the faulting instruction, so it gets the space. */
+ 	for (s = tag; *s && n < 20; s++) b[n++] = *s;
+ 	if (str) {
+ 		b[n++] = ':'; b[n++] = ' ';
+-		for (s = str; *s && n < 72; s++) {
++		for (s = str; *s && n < 52; s++) {
+ 			char c = *s;
+ 			if (c >= 'a' && c <= 'z') c -= 32;
+ 			b[n++] = c;
+ 		}
+ 	}
+ 	b[n] = 0;
+-	c1_text(fb, b, 16, 40, 4, 0xFFFFFFFFu);
++	c1_text(fb, b, 16, 40, 6, 0xFFFFFFFFu);
+ 	n = 0; b[n++] = 'P'; b[n++] = 'C'; b[n++] = '=';
+ 	for (i = 60; i >= 0; i -= 4) {
+ 		int d = (pc >> i) & 0xF;
+ 		b[n++] = d < 10 ? '0' + d : 'A' + (d - 10);
+ 	}
+ 	b[n] = 0;
+-	c1_text(fb, b, 16, 160, 4, 0xFFFFFFFFu);
++	c1_text(fb, b, 16, 220, 8, 0xFFFFFFFFu);
+ 	__asm__ __volatile__("dsb sy" : : : "memory");
+ }
+ 
+--- a/include/linux/c1_sticklog.h
++++ b/include/linux/c1_sticklog.h
+@@ -63,12 +63,21 @@
+ /* record kind */
+ #define REX_SL_K_STAGE		1	/* a boot stage was reached */
+ #define REX_SL_K_HB		2	/* heartbeat, from the 250 ms pet timer */
+-#define REX_SL_K_OPEN_FAIL	3	/* blkdev_get_by_path() failed */
++#define REX_SL_K_OPEN_FAIL	3	/* the open failed (v79: dev_t scan miss) */
+ #define REX_SL_K_WRITE_FAIL	4	/* the device opened, the write did not */
+ #define REX_SL_K_VERIFY_FAIL	5	/* write returned OK, readback differed */
+ #define REX_SL_K_PANIC		6	/* panic() */
+ #define REX_SL_K_DIE		7	/* die() - an oops */
+ #define REX_SL_K_VERDICT	8	/* the device state changed, and we painted */
++#define REX_SL_K_FOUND		9	/* v79: the partition appeared (see below) */
++#define REX_SL_K_NOIRQ		10	/* v79: a record was SKIPPED because IRQs
++					 * were disabled in the caller (panic()
++					 * local_irq_disable's before the hook),
++					 * which makes submit_bio_wait()
++					 * uncompletable. err carries 0; the
++					 * seq number does NOT advance, so a
++					 * NOIRQ record is a marker, not a
++					 * write. See rex_sticklog_emit(). */
+ 
+ /* verdict states, mirrored by the on-panel colour */
+ #define REX_SL_V_NONE		0	/* no verdict painted yet */
+@@ -77,7 +86,7 @@
+ #define REX_SL_V_OK		3	/* write verified by readback  -> CYAN    */
+ 
+ #define REX_SL_RB		0xA5A5A5A5U	/* written LAST: record is whole */
+-#define REX_SL_BUILD		0x78U			/* v78 */
++#define REX_SL_BUILD		0xA2U			/* v108: 4 bands (LG ABI), scan oops fix */
+ 
+ /*
+  * 64 bytes, 4-byte aligned at every offset, and every field naturally aligned
+--- a/include/linux/crumb.h
++++ b/include/linux/crumb.h
+@@ -12,6 +12,15 @@
+  * if the address is not mapped, the store is silently skipped (execution
+  * continues at the fixup label). On the TV the store lands normally.
+  *
++ * DANGER: never call crumb_write() (or any other fault-tolerant store) while
++ * holding mm->mmap_sem for WRITE -- e.g. inside setup_arg_pages() or
++ * shift_arg_pages(). On arm64 4.4 a fault on an unmapped address whose PC is
++ * in the exception tables makes do_page_fault() skip no_context and block in
++ * down_read(&mm->mmap_sem) (arch/arm64/mm/fault.c: trylock fails,
++ * search_exception_tables() is true -> `retry: down_read()`). The task then
++ * deadlocks on a lock it holds itself: kernel_init wedges forever with no
++ * panic. Cost us v80..v85.
++ *
+  * NOTE: `volatile` is deliberate -- these are MMIO-ish scratch words and
+  * must not be optimized away.
+  */
+--- a/include/net/cfg80211.h
++++ b/include/net/cfg80211.h
+@@ -82,6 +82,15 @@
+ 	IEEE80211_BAND_2GHZ = NL80211_BAND_2GHZ,
+ 	IEEE80211_BAND_5GHZ = NL80211_BAND_5GHZ,
+ 	IEEE80211_BAND_60GHZ = NL80211_BAND_60GHZ,
++	/*
++	 * rex v108, LG ABI: LG's 4.4.84-229.kcl4tv.6 tree has FOUR bands, not
++	 * three. Measured from stock nl80211_trigger_scan (wdev @0x40, wiphy
++	 * @0x58, no_cck @0x6a, channels[] @0x70 in cfg80211_scan_request = rates[4])
++	 * and from wlan_mt7668.ko, which oopsed in mtk_cfg80211_scan+0x1f0 reading
++	 * channels[] 8 bytes off (v107). This also explains the v103 wiphy "pad":
++	 * it was bands[4]. Never registered by any driver; bands[3] stays NULL.
++	 */
++	IEEE80211_BAND_LG_RSVD3,
+ 
+ 	/* keep last */
+ 	IEEE80211_NUM_BANDS
+@@ -3258,6 +3267,7 @@
+ 
+ 	struct ieee80211_supported_band *bands[IEEE80211_NUM_BANDS];
+ 
++
+ 	/* Lets us get back the wiphy on the callback */
+ 	void (*reg_notifier)(struct wiphy *wiphy,
+ 			     struct regulatory_request *request);
+--- a/init/main.c
++++ b/init/main.c
+@@ -682,11 +682,75 @@
+ /* Seeded from the LIVE doorbell value in rex_start_early_wdog(). The micom
+  * rejects a sequence rollback: v44 restarted at 0xFACE0000 while stock had
+  * advanced to ~0xFACE24xx, so the micom saw the counter go backwards and reset
+- * at ~30s. Verified live: freezing micomservice and continuing the counter
+- * monotonically from its current value keeps the box alive with no message
+- * block and no handshake -- the bare doorbell counter IS the keepalive. */
++ * at ~30s. The micom keeps this register across the kexec handoff. */
+ static u32 micom_seq;
+ 
++/* Task 306: a bare doorbell write is NOT the keepalive. Live replay from stock
++ * userspace proved the micom ucom mailbox needs the full transaction at
++ * 0xf0004000: frame word (0x200) = 0x00000403 (len+1=3, type=4, measured),
++ * doorbell (0x204) = 0xFACE0000|seq, payload (0x208) = 0xC0C0, ack clear
++ * (0x180) = 0, start (0x280) = 1, then poll ack (0x180) bit0 (stock budget =
++ * 0x017D7840 ns = 25 ms), then compare echo (0x4104) to the doorbell.
++ * Frozen micomservice + this transaction survived 60 s at 25 Hz (1500/1500)
++ * AND at 4 Hz (240/240) with noack=0 mismatch=0, btime unchanged.
++ * Counters are persisted nowhere (diagnostic only). */
++#define REX_UCOM_FRAME		0x00000403u	/* (len+1) | type<<8 */
++#define REX_UCOM_PAYLOAD	0x0000C0C0u
++static u32 rex_ucom_noack;
++static u32 rex_ucom_mismatch;
++
++/* v94: how many times the 250 ms pet timer has actually RUN. The stick
++ * logger samples this every 10 s, so the record itself answers the question
++ * the v93 run could not: when the board died at 739 s with heartbeats still
++ * flowing, had the pet timer stopped ~30 s earlier (micom starved -> hardware
++ * reset) or was it petting fine and something ELSE reset us? A delta of ~40
++ * per 10 s means alive; 0 means the timer died and the kthread did not. */
++static unsigned int rex_pet_timer_ticks;
++
++/* v94: pet health for the stick log. Returns the timer tick count and copies
++ * the two failure counters. Called from the logger kthread (process context). */
++unsigned int rex_pet_health(u32 *noack, u32 *mismatch)
++{
++	if (noack)
++		*noack = rex_ucom_noack;
++	if (mismatch)
++		*mismatch = rex_ucom_mismatch;
++	return rex_pet_timer_ticks;
++}
++
++static void rex_micom_ucom_pet(void)
++{
++	u32 seq, echo;
++	int i, acked = 0;
++
++	if (!micom_base)
++		return;
++	seq = (++micom_seq) & 0xFFFFu;
++	__raw_writel(REX_UCOM_FRAME, micom_base + 0x200);
++	__raw_writel(0xFACE0000u | seq, micom_base + 0x204);
++	__raw_writel(REX_UCOM_PAYLOAD, micom_base + 0x208);
++	__asm__ __volatile__("dsb sy" : : : "memory");
++	__raw_writel(0, micom_base + 0x180);	/* clear ack */
++	__raw_writel(1, micom_base + 0x280);	/* start transmit */
++	__asm__ __volatile__("dsb sy" : : : "memory");
++	/* sched_clock() is not up yet when the timer is armed (it runs before
++	 * sched_clock_postinit()); udelay uses the arch counter time_init set up. */
++	for (i = 0; i < 25000; i++) {
++		if (__raw_readl(micom_base + 0x180) & 1u) {
++			acked = 1;
++			break;
++		}
++		udelay(1);
++	}
++	if (!acked) {
++		rex_ucom_noack++;
++		return;
++	}
++	echo = __raw_readl(micom_base + 0x104);
++	if (echo != (0xFACE0000u | seq))
++		rex_ucom_mismatch++;
++}
++
+ /* Rex: continuously mirror the kernel printk log into a RESERVED RAM region that
+  * STOCK also leaves untouched -> survives the crash+reset. After the box resets
+  * to stock, read it and `strings` it to SEE the actual kernel errors (USB probe
+@@ -747,11 +811,12 @@
+ 
+ static void rex_wdog_timer_fn(unsigned long data)
+ {
+-	/* MINIMAL & FAULT-FREE: ring the micom doorbell AND do the proven 0xB1
+-	 * pet so the box survives no matter which keepalive the micom wants. */
+-	if (micom_base)
+-		__raw_writel(0xFACE0000u | (++micom_seq & 0xFFFFu),
+-			     micom_base + 0x204);		/* 0xf0004204 */
++	/* v94: count real timer firings (see rex_pet_health). */
++	rex_pet_timer_ticks++;
++	/* MINIMAL & FAULT-FREE: the full micom ucom mailbox transaction (task
++	 * 306: live-proven keepalive) so the box survives no matter which
++	 * keepalive the micom wants. */
++	rex_micom_ucom_pet();
+ 	rex_pet_watchdogs();
+ 	/* Task 36: bump the stage-beacon heartbeat. This is the only record
+ 	 * of WHEN our own kernel last did anything, which is the number the
+@@ -780,8 +845,26 @@
+ }
+ 
+ /* Called from start_kernel after time_init(): arm the pet timer. */
++/* Task 303 (test-only knob): `rex_hw=0` disables every hard-coded C1 MMIO
++ * access in this file (SP805, micom, the log mirror). It exists so the same
++ * kernel can be booted under QEMU -M virt, where 0xfd200000/0xf0004000 are
++ * unmapped and the first __raw_readl would die() before the initcalls we
++ * actually want to exercise ever run. DEFAULT 1 (the C1 behaviour is
++ * unchanged), and the fire image is built with the default. */
++static unsigned int rex_hw_on = 1;
++static int __init set_rex_hw(char *str)
++{
++	rex_hw_on = simple_strtoul(str, NULL, 0) ? 1 : 0;
++	return 0;
++}
++early_param("rex_hw", set_rex_hw);
++
+ void __init rex_start_early_wdog(void)
+ {
++	if (!rex_hw_on) {
++		pr_info("rex: rex_hw=0 - C1 MMIO (SP805/micom) disabled\n");
++		return;
++	}
+ 	/* ioremap the SP805 watchdog base (physical 0xfd200000, 0x1000 bytes).
+ 	 * The DTB has watchdog@fd200000 = arm,sp805 — this is the real C1
+ 	 * watchdog. If the mapping fails (QEMU, no DTB node), sp805_base stays
+@@ -791,7 +874,11 @@
+ 	 * armed by the bootloader/stock. Unlock WdogLock then clear RESEN. Harmless
+ 	 * if the block isn't present or already disabled. */
+ 	if (sp805_base) {
+-		__raw_writel(0x1ACCE551u, sp805_base + 0x0C0);	/* unlock  */
++		/* v80: WdogLock is at 0xC00, not 0xC0 (SP805 TRM; verified
++		 * live on stock: 0xfd200c00 reads 0, 0xfd2000c0 is WdogPeriphID2).
++		 * Harmless either way today - stock leaves WDTCTRL=0 - but the
++		 * unlock never actually happened until now. */
++		__raw_writel(0x1ACCE551u, sp805_base + 0xC00);	/* unlock  */
+ 		__raw_writel(0x00000000u, sp805_base + 0x008);	/* disable */
+ 	}
+ 	/* Rex: map the micom mailbox block (phys 0xf0004000, one page covers the
+@@ -813,6 +900,8 @@
+  * at early_initcall, where mm is up and ioremap works, then re-seed + re-arm. */
+ static int __init rex_micom_initcall(void)
+ {
++	if (!rex_hw_on)
++		return 0;	/* task 303 test knob: no C1 MMIO in QEMU */
+ 	if (!micom_base)
+ 		micom_base = ioremap(0xf0004000, 0x1000);
+ 	if (micom_base && !micom_seq)
+@@ -886,7 +975,7 @@
+ 	 * the EHCI driver doesn't log the port state we'd stay blind. Bases are the
+ 	 * EHCI cells from the DTB (0xc3404000/0xc3410000/0xc3414000/0xc3420000),
+ 	 * the last being the WiFi bus. PORTSC starts at EHCI cap+0x44. */
+-	{
++	if (rex_hw_on) {
+ 		/* EHCI cells in DTB order (see lg115x_init_usb: xhci, then ehci,
+ 		 * then ohci, then drd2). The 4 ehci nodes are c3400000, c3410000,
+ 		 * c3420000, c3440000 -> generic-ehci.0..3. The WiFi bus 5 is
+@@ -1523,9 +1612,13 @@
+ 
+ static int __init rex_display_initcall(void)
+ {
+-	u32 hw = rex_osd_fbmem();
++	u32 hw;
+ 	volatile u32 *fb;
+ 
++	if (!rex_hw_on)
++		return 0;	/* task 303 test knob: no C1 OSD MMIO in QEMU */
++	hw = rex_osd_fbmem();
++
+ 	if (!hw || hw == (u32)C1_FB_PHYS)
+ 		return 0;		/* nothing to say, or the usual address */
+ 	/* Repaint the beacon at the address the hardware really uses, so a
+@@ -1557,6 +1650,11 @@
+ 	crumb_write((volatile void *)0xFE062208, 1);		/* pet SoC wdog  */
+ 	crumb_write((volatile void *)0xFE060500, 0x01000605);	/* micom pet cmd */
+ 	crumb_write((volatile void *)0xFE060504, 0xb1);	/* micom pet data*/
++	/* v85: the SoC scratch registers do NOT survive the board reset - all
++	 * of them read back 0 on stock after a fire. Mirror the stage onto the
++	 * stick instead, which does survive. This is now the only channel that
++	 * outlives the crash, so every one of these crumbs is a real marker. */
++	rex_sticklog_stage((u8)(stage & 0xff), "crumb");
+ }
+ 
+ /* Rewritten with crumb_write(): no-op on unmapped targets (QEMU), real on TV. */
+@@ -2020,10 +2118,19 @@
+ 	"late",
+ };
+ 
++/* v84 diagnostic: where the boot CPU is inside do_initcalls(). Written by
++ * the loop below, read by rex_sticklog_heartbeat() so every heartbeat record
++ * names the level and initcall in progress. 0xff = not started / unknown,
++ * 0xfe = do_initcalls finished. */
++u8 rex_initcall_level = 0xff;
++u8 rex_initcall_idx = 0xff;
++
+ static void __init do_initcall_level(int level)
+ {
+ 	initcall_t *fn;
++	int idx = 0;
+ 
++	rex_initcall_level = (u8)level;
+ 	strcpy(initcall_command_line, saved_command_line);
+ 	parse_args(initcall_level_names[level],
+ 		   initcall_command_line, __start___param,
+@@ -2031,8 +2138,23 @@
+ 		   level, level,
+ 		   NULL, &repair_env_string);
+ 
+-	for (fn = initcall_levels[level]; fn < initcall_levels[level+1]; fn++)
++	for (fn = initcall_levels[level]; fn < initcall_levels[level+1]; fn++) {
++		/* v83 diagnostic: tag each level-7 (late) initcall on the
++		 * stick BEFORE calling it, so the last Lnn record names the
++		 * call the kernel hung in. The device opens mid-level, so
++		 * earlier calls are a no-op inside rex_sticklog_stage(). */
++		if (level == 7) {
++			char tag[16];
++			tag[0] = 'L';
++			tag[1] = '0' + (idx / 10);
++			tag[2] = '0' + (idx % 10);
++			tag[3] = '\0';
++			rex_sticklog_stage((u8)(0x80 + idx), tag);
++		}
++		rex_initcall_idx = (u8)idx;
+ 		do_one_initcall(*fn);
++		idx++;
++	}
+ }
+ 
+ static void __init do_initcalls(void)
+@@ -2048,6 +2170,8 @@
+ 		do_initcall_level(level);
+ 		rex_rebootat_hit(initcall_level_names[level]);
+ 	}
++	rex_initcall_level = 0xfe;
++	rex_initcall_idx = 0xfe;
+ 	rex_rebootat_hit("initcalls");
+ }
+ 
+@@ -2128,16 +2252,24 @@
+ 	boot_crumb_live(0x91);
+ 	{ volatile u32 *__fb = (volatile u32 *)__va(0x57418000UL); c1_stage(__fb, 0x91); }
+ 	mark_rodata_ro();
++	boot_crumb_live(0x9E);
++	{ volatile u32 *__fb = (volatile u32 *)__va(0x57418000UL); c1_stage(__fb, 0x9E); }
+ 	mark_romempool_ro();
+ 	ekp_start();
++	boot_crumb_live(0x9F);
++	{ volatile u32 *__fb = (volatile u32 *)__va(0x57418000UL); c1_stage(__fb, 0x9F); }
+ 	system_state = SYSTEM_RUNNING;
+ 	numa_default_policy();
++	boot_crumb_live(0xA0);
++	{ volatile u32 *__fb = (volatile u32 *)__va(0x57418000UL); c1_stage(__fb, 0xA0); }
+ 
+ #ifdef CONFIG_REALTEK_LOGBUF
+         kthread_run(thread_logbuf_reader,NULL,"RtdLogReader");
+ #endif
+ 
+ 	flush_delayed_fput();
++	boot_crumb_live(0xA1);
++	{ volatile u32 *__fb = (volatile u32 *)__va(0x57418000UL); c1_stage(__fb, 0xA1); }
+ 
+ #ifdef CONFIG_ANDROID_RECOVERY_KERNEL
+ 	rtk_post_processing();
+--- a/init/rex_sticklog.c
++++ b/init/rex_sticklog.c
+@@ -78,6 +78,7 @@
+ #include <linux/blkdev.h>
+ #include <linux/bio.h>
+ #include <linux/genhd.h>
++#include <linux/device.h>	/* class_dev_iter_* (the block-class scan) */
+ #include <linux/kthread.h>
+ #include <linux/delay.h>
+ #include <linux/reboot.h>
+@@ -87,6 +88,7 @@
+ #include <linux/mm.h>	/* page_address() */
+ #include <linux/highmem.h>	/* __free_page() */
+ #include <linux/atomic.h>	/* cmpxchg() */
++#include <linux/spinlock.h>	/* the v85 pending-stage ring */
+ /* NOTE: kstrtoul() is in linux/kstrtox.h in 4.4 - there is no linux/hex.h
+  * until 4.5. The first build of this file failed on that include, which is
+  * why the helper below is simple_strtoul instead. */
+@@ -100,14 +102,44 @@
+  * rex_sticklog=0|1        master switch. DEFAULT 0, so the A/B is one flag
+  *                         and a build with this file present but unselected
+  *                         behaves exactly like the image before it.
+- * rex_stickdev=<path>     default /dev/sda1. The allowlist in
+- *                         rex_sticklog_dev_ok() rejects anything else,
+- *                         including sda2 and the whole-disk /dev/sda.
++ * rex_stickdev=<name>     default /dev/sda1. v79: the PATH is no longer
++ *                         resolved - only the basename ("sda1") is used,
++ *                         to find the partition in the BLOCK CLASS. The
++ *                         allowlist in rex_sticklog_dev_ok() still rejects
++ *                         anything else, including sda2 and the whole
++ *                         disk sda, and it is applied to the NAME the
++ *                         block layer reports, not to a path.
+  * rex_stickoff=<hex>      default 0x100000 (1 MiB), overridable for a
+  *                         different stick layout.
++ *
++ * WHY v79 EXISTS (task 303, the root cause found on the real TV)
++ * ---------------------------------------------------------------
++ * v78 opened the stick with blkdev_get_by_path("/dev/sda1"), which is a VFS
++ * PATH lookup. On our kernel no such path ever exists:
++ *   - devtmpfs is only mounted by prepare_namespace() (skipped because the
++ *     embedded initramfs has /init) or by userspace /init (which the v77/v78
++ *     fires proved never runs),
++ *   - the initramfs /dev holds exactly console/mem/null.
++ * So the retry thread spun for its whole 20 s window on -ENOENT, painted
++ * MAGENTA and wrote nothing. The stick was read back on stock and contains
++ * no REXSL2 records - proven, see notes/303-analysis.md.
++ * v79 finds the partition by NAME in the block class (class_dev_iter over
++ * block_class + disk_part_iter, the same walk /proc/partitions uses) and
++ * opens it with blkdev_get_by_dev(), i.e. by dev_t with NO pathname and NO
++ * mounted /dev. That works as soon as sd has registered the partition,
++ * which is after lg115x_init_usb() + usb_storage + sd + msdos all ran - all
++ * of which do run under `nouserinit` (proven: the v78 user-initcall table
++ * contains exactly lg115x_init_usb and usb_storage_driver_init, both group
++ * "USB", identical to stock's live table).
+  * ---------------------------------------------------------------------- */
+ static unsigned int rex_sticklog_on;
+-static char *rex_sticklog_dev = "/dev/sda1";
++/* The cmdline value is copied into a buffer we own: `str` points into
++ * parse_early_param()'s tmp_cmdline, which parse_args() rewrites IN PLACE
++ * (it NUL-splits every token as it walks), so a saved pointer can end up
++ * watching bytes that later become "\0\0\0...". v78 had the same pointer
++ * store and would have hit the same thing once anything actually ran. */
++static char rex_sticklog_devbuf[32] = "/dev/sda1";
++static char *rex_sticklog_dev = rex_sticklog_devbuf;
+ static unsigned long rex_sticklog_off = REX_SL_BASE_DEFAULT;
+ 
+ static int __init set_rex_sticklog(char *str)
+@@ -119,8 +151,11 @@
+ 
+ static int __init set_rex_stickdev(char *str)
+ {
+-	if (str && *str)
+-		rex_sticklog_dev = str;
++	/* Copy, never alias: see the comment on rex_sticklog_devbuf. */
++	if (str && *str) {
++		strlcpy(rex_sticklog_devbuf, str, sizeof(rex_sticklog_devbuf));
++		rex_sticklog_dev = rex_sticklog_devbuf;
++	}
+ 	return 0;
+ }
+ early_param("rex_stickdev", set_rex_stickdev);
+@@ -147,8 +182,14 @@
+ }
+ early_param("rex_stickoff", set_rex_stickoff);
+ 
+-/* One heartbeat write per second. See the cost note in the file header. */
+-#define REX_STICKLOG_HB_MS	1000
++/* One heartbeat write per 250 ms (v81). Was 1000: at 1 Hz the v80 readback
++ * could not tell "the board died at 5.0 s" from "at 6.0 s", which is the
++ * difference between dying during the /init step that starts at 5 s and one
++ * that starts at 6 s. The kthread already polls at 250 ms, so this adds no
++ * wakeups - only one more 3-I/O record per quarter second, and cost_j in
++ * every record reports what that actually costs. See the cost note in the
++ * file header. */
++#define REX_STICKLOG_HB_MS	250
+ /* How long to wait for the block device to appear before giving up on it
+  * for good and painting the "no device" verdict. */
+ #define REX_STICKLOG_WAIT_MS	20000
+@@ -163,6 +204,13 @@
+ static u32 rex_sl_last_cost;		/* jiffies the previous write took */
+ static unsigned int rex_sl_first_fail_j;
+ static int rex_sl_nosda_painted;
++/* v79: jiffies of the first scan hit - i.e. WHEN the partition appeared. */
++static u32 rex_sl_found_j;
++/* v79: set once the FOUND record has been written, so a reopen after a
++ * failed write does not emit a second one. */
++static int rex_sl_found_written;
++/* v79: count of records we SKIPPED because the caller had IRQs disabled. */
++static u32 rex_sl_noirq_skipped;
+ 
+ /*
+  * `busy` is an atomic_cmpxchg test-and-set, NOT a lock. rex_sticklog_emit()
+@@ -188,6 +236,11 @@
+ 
+ /* Defined further down; used by rex_sticklog_emit() above. */
+ static void rex_sticklog_paint_verdict(void);
++/* v85: defined after emit(); called by the logger thread right after open. */
++static void rex_sticklog_flush_pending(void);
++/* v94: defined after rex_sticklog_died(); called by the logger thread. */
++static void rex_sticklog_flush_died(void);
++static void rex_sticklog_petstat(void);
+ 
+ /* Public entry points, defined at the end of this file. Declared here because
+  * the thread below calls the heartbeat. */
+@@ -310,6 +363,38 @@
+ 	return 0;
+ }
+ 
++/* ---------------------------------------------------------------------- *
++ * v85: PENDING STAGE RING
++ *
++ * Why: rex_sticklog_stage() used to DROP every stage that fired before
++ * /dev/sda1 opened, which is why every build so far reported "stage
++ * records: 0". The device opens at ~4.3 s - in the MIDDLE of the window we
++ * are bisecting (initcalls done -> preinit) - so the dropped ones are
++ * exactly the ones that matter.
++ *
++ * Queue the last REX_SL_PEND stages in RAM; the kthread flushes them the
++ * moment the open succeeds. Order is preserved. The jiffies stamped into
++ * each record is the time the stage ACTUALLY fired, not the flush time,
++ * via rex_sl_jif_override - otherwise all of them would claim ~4.3 s and
++ * the one question they exist to answer (did stage X happen before or
++ * after the device appeared?) would be lost.
++ * ---------------------------------------------------------------------- */
++#define REX_SL_PEND	24
++
++struct rex_sl_pend_rec {
++	u8	id;
++	u32	jif;
++	char	nm[16];
++};
++
++static struct rex_sl_pend_rec rex_sl_pend[REX_SL_PEND];
++static unsigned int rex_sl_pend_head;
++static unsigned int rex_sl_pend_cnt;
++static DEFINE_SPINLOCK(rex_sl_pend_lock);
++
++/* Set while flushing a queued stage so emit() stamps the original jiffies. */
++static u32 rex_sl_jif_override;
++
+ /* Build the record, checksum it, write it, read it back, prove it. */
+ static int rex_sticklog_emit(u8 kind, u8 stage_id, const char *name,
+ 			     int err_in, u32 sector_hint)
+@@ -320,6 +405,45 @@
+ 	int err;
+ 	unsigned long j0;
+ 
++	/*
++	 * v79 IRQ GUARD. submit_bio_wait() ends in wait_for_completion(),
++	 * which can only be woken by the HCD's INTERRUPT. panic() calls our
++	 * die-hook AFTER local_irq_disable(), so a write issued there would
++	 * sleep forever with IRQs off: no panic colour, no reset, a bricked
++	 * fire that looks like a hard hang. v78 never hit this only because
++	 * rex_sl_bdev was always NULL (the path bug) so the hook always
++	 * returned immediately. Now that v79 really opens the stick, the
++	 * guard is what keeps the panic path safe: with IRQs off we do NO
++	 * I/O at all, we count the skipped record and return. The count is
++	 * printed in the next heartbeat and painted in the verdict string,
++	 * so a NOIRQ skip is visible rather than silent.
++	 *
++	 * in_atomic() catches the oops path where a spinlock is held
++	 * (die() calls us before taking die_lock, but a nested die() would
++	 * already hold it); GFP_NOIO allocation under one would also warn.
++	 * Being conservative here costs one record and saves the whole
++	 * "readable panic screen" outcome, which is worth more than any
++	 * single record.
++	 */
++	/*
++	 * v96 DEVICE GUARD. emit() used to trust every caller to have checked
++	 * rex_sl_bdev. rex_sticklog_heartbeat() did; rex_sticklog_petstat()
++	 * (added in v94) did not. So 10 s into the kthread, with NO stick
++	 * present, petstat built a bio with bi_bdev == NULL and
++	 * submit_bio_wait() dereferenced it inside blk_queue_bio(). That
++	 * oopsed the logger kthread in process context - which is exactly the
++	 * signature of v94 and v95: the box stayed in our kernel, the panel
++	 * stopped changing, no heartbeats, no DIE record, nothing to read back.
++	 * The test belongs HERE, once, not in each caller.
++	 */
++	if (!rex_sl_bdev)
++		return -ENODEV;
++
++	if (irqs_disabled() || in_atomic()) {
++		rex_sl_noirq_skipped++;
++		return -EWOULDBLOCK;
++	}
++
+ 	if (!rex_sticklog_try())
+ 		return -EBUSY;
+ 	seq = rex_sl_seq;
+@@ -330,7 +454,21 @@
+ 		sect = sector_hint;
+ 	off = (slot % REX_SL_PER_SECTOR) * REX_SL_REC_BYTES;
+ 
+-	memset(buf, 0, sizeof(buf));
++	/*
++	 * v80 SECTOR PRESERVE. One sector holds 8 records. v79 wrote the WHOLE
++	 * sector for ONE record, zeroing the other 7: FOUND (seq 0) and VERDICT
++	 * (seq 1) were wiped by heartbeats seq 2..7 in sector 2048, and on the
++	 * stick only the last record of each sector survived (seq 7, 15, 23...).
++	 * The console showed the proof, the medium did not - which is exactly
++	 * the failure this logger exists to prevent.
++	 *
++	 * So: read the sector, patch our slot, write it back. One extra I/O per
++	 * record. A read failure is not fatal - a never-written sector reads as
++	 * junk and a zeroed sector is still better than no record - but it means
++	 * this record's sector started blank.
++	 */
++	if (rex_sticklog_xfer(sect, buf, REX_SL_SECTOR, 0))
++		memset(buf, 0, sizeof(buf));
+ 	rec = (struct rex_sl_rec *)(buf + off);
+ 	rec->magic[0] = REX_SL_MAGIC0;
+ 	rec->magic[1] = REX_SL_MAGIC1;
+@@ -341,7 +479,9 @@
+ 	rec->kind = kind;
+ 	rec->stage_id = stage_id;
+ 	rec->seq = seq;
+-	rec->jiffies = jiffies;
++	/* v85: a stage flushed from the pending ring carries the time it
++	 * really fired; everything else stamps now. */
++	rec->jiffies = rex_sl_jif_override ? rex_sl_jif_override : jiffies;
+ 	if (name) {
+ 		int i;
+ 		for (i = 0; i < 15 && name[i]; i++)
+@@ -461,7 +601,18 @@
+ 	{
+ 		char b[64];
+ 		int n = 0, i;
+-		const char *p = "RECS=";
++		const char *p;
++
++		/* v79: FIND=<hex jiffies> - when the partition appeared, the
++		 * number the brief asks to see. Zero means "not yet". */
++		p = "FIND=";
++		while (*p) b[n++] = *p++;
++		for (i = 28; i >= 0; i -= 4) {
++			int d = (rex_sl_found_j >> i) & 0xF;
++			b[n++] = d < 10 ? '0' + d : 'A' + d - 10;
++		}
++		b[n++] = ' ';
++		p = "RECS=";
+ 		while (*p) b[n++] = *p++;
+ 		for (i = 28; i >= 0; i -= 4) {
+ 			int d = (rex_sl_seq >> i) & 0xF;
+@@ -477,6 +628,22 @@
+ 		b[n] = 0;
+ 		c1_text(fb, b, 16, 300, 4, 0xFFFFFFFFu);
+ 	}
++	/* v79: a skipped-because-IRQs-off record is information, not noise:
++	 * it means the kernel reached panic()/die() AFTER the stick was
++	 * opened. Say so on the panel rather than leaving it to the log. */
++	if (rex_sl_noirq_skipped) {
++		char b[32];
++		int n = 0, i;
++		const char *p = "NOIRQ SKIP=";
++
++		while (*p) b[n++] = *p++;
++		for (i = 28; i >= 0; i -= 4) {
++			int d = (rex_sl_noirq_skipped >> i) & 0xF;
++			b[n++] = d < 10 ? '0' + d : 'A' + d - 10;
++		}
++		b[n] = 0;
++		c1_text(fb, b, 16, 400, 4, 0xFFFFFFFFu);
++	}
+ 	__asm__ __volatile__("dsb sy" : : : "memory");
+ }
+ 
+@@ -516,11 +683,81 @@
+  * find no device, must be cheap and must not count as failures - and the
+  * TIMER path is the one that matters, because it is the only thing still
+  * running after the stages end. Hence the kthread below, which does nothing
+- * but retry the open and heartbeat.
++ * but retry the scan and heartbeat.
+  */
++
++/*
++ * v79: the BASENAME the block layer will report for our target.
++ *
++ * The cmdline value is still a path ("/dev/sda1", the same spelling as v78,
++ * so a fire script that sets REX_STICKDEV needs no change), but the PATH is
++ * never resolved - on this kernel it can never exist (see the v79 comment at
++ * the top of this file). What we keep from it is only the name the block
++ * layer gives the partition, i.e. what /proc/partitions prints: disk->disk_name
++ * ("sda") + the partition number, as spelled by disk_name() - "sda1".
++ *
++ * The ALLOWLIST is still applied to the full cmdline value exactly as v78
++ * applied it (one letter, partition digit 1, nothing else, sda2 refused
++ * outright), so the kernel still cannot be pointed at a whole disk or at the
++ * firmware-dump partition, and a name that does not even look like sdX1 is
++ * refused before anything is opened.
++ */
++static const char *rex_sticklog_basename(void)
++{
++	const char *p = rex_sticklog_dev;
++
++	if (!p)
++		return NULL;
++	if (!strncmp(p, "/dev/", 5))
++		p += 5;
++	return *p ? p : NULL;
++}
++
++/*
++ * v79: find the partition by NAME in the block class and return its dev_t.
++ *
++ * The block class (block_class, include/linux/genhd.h) holds one struct device
++ * per DISK and one per PARTITION; the partitions carry dev->type ==
++ * &part_type (block/partition-generic.c, EXPORTED), and their kobject name is
++ * exactly what /proc/partitions prints - "sda1" - because add_partition()
++ * dev_set_name()s it with disk_name(disk, partno, ...). So the scan is:
++ *   for every device in block_class
++ *     if it is a partition and its name is the one we want -> its dev_t.
++ * No VFS, no /dev, no mount, no path, and no need for genhd.c's static
++ * disk_type. It works the moment add_partition() has registered the
++ * partition, which is the very thing we are waiting for, and it needs
++ * NOTHING that our kernel does not already do.
++ *
++ * Returns 0 if there is no such partition YET (the caller retries), or a
++ * nonzero dev_t if there is one.
++ */
++static dev_t rex_sticklog_scan(const char *want)
++{
++	struct class_dev_iter citer;
++	struct device *dev;
++	dev_t found = 0;
++
++	if (!want)
++		return 0;
++
++	class_dev_iter_init(&citer, &block_class, NULL, NULL);
++	while ((dev = class_dev_iter_next(&citer))) {
++		if (dev->type != &part_type)
++			continue;	/* disks and anything else: not a partition */
++		if (strcmp(dev_name(dev), want))
++			continue;
++		found = dev->devt;
++		break;
++	}
++	class_dev_iter_exit(&citer);
++	return found;
++}
++
+ static int rex_sticklog_open(void)
+ {
++	const char *want = rex_sticklog_basename();
+ 	struct block_device *bdev;
++	dev_t devt;
+ 	int err;
+ 
+ 	if (rex_sl_bdev)
+@@ -535,15 +772,46 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	bdev = blkdev_get_by_path(rex_sticklog_dev, FMODE_READ | FMODE_WRITE,
+-				  (void *)&rex_sl_bdev);
++	devt = rex_sticklog_scan(want);
++	if (!devt)
++		return -ENODEV;	/* not there yet; the thread retries */
++
++	/*
++	 * Open by dev_t, NOT by path. blkdev_get_by_dev() is the same code
++	 * blkdev_get_by_path() runs after its lookup_bdev() - it is only the
++	 * PATH RESOLUTION that never worked on this kernel. Keep the same
++	 * FMODE_READ|FMODE_WRITE mode and keep the same read-only refusal
++	 * blkdev_get_by_path() applies afterwards, so what a write-protected
++	 * stick sees is unchanged from v78.
++	 */
++	bdev = blkdev_get_by_dev(devt, FMODE_READ | FMODE_WRITE,
++				 (void *)&rex_sl_bdev);
+ 	if (IS_ERR(bdev)) {
+ 		err = PTR_ERR(bdev);
+ 		return err;
+ 	}
++	if (bdev_read_only(bdev)) {
++		blkdev_put(bdev, FMODE_READ | FMODE_WRITE);
++		pr_err("rex_sticklog: %s is read-only - refusing to write\n",
++		       want);
++		return -EACCES;
++	}
++
++	/*
++	 * THE record the brief asks for: WHEN the stick's block device
++	 * appeared. rex_sl_found_j holds the jiffies of the first scan hit,
++	 * which is "when the block layer registered the partition" to within
++	 * one 250 ms poll - and it goes ON THE STICK as a FOUND record, so
++	 * the timestamp survives the reset (unlike a printk).
++	 */
++	if (!rex_sl_found_j) {
++		rex_sl_found_j = jiffies;
++		pr_info("rex_sticklog: %s appeared at jiffies %u (dev %u:%u)\n",
++			want, rex_sl_found_j, MAJOR(devt), MINOR(devt));
++	}
+ 	rex_sl_bdev = bdev;
+-	pr_info("rex_sticklog: opened %s, writing at offset 0x%lx\n",
+-		rex_sticklog_dev, rex_sticklog_off);
++	pr_info("rex_sticklog: opened %s (dev %u:%u), writing at offset 0x%lx\n",
++		want, MAJOR(devt), MINOR(devt), rex_sticklog_off);
+ 	return 0;
+ }
+ 
+@@ -551,66 +819,101 @@
+  * The retry thread
+  *
+  * This is the tail of the whole design and the reason the per-stage writes
+- * are not enough on their own: /dev/sda1 appears seconds after the stages
++ * are not enough on their own: the partition appears seconds after the stages
+  * end, so somebody has to still be trying afterwards. It is a kthread rather
+  * than a timer callback because submit_bio_wait() SLEEPS, which a timer
+  * softirq may not do.
++ *
++ * v79: the retry no longer STOPS after REX_STICKLOG_WAIT_MS. The brief for
++ * task 303 is explicit - "the logger must keep retrying until the stick's
++ * block device appears" - and on this board the USB bus can come up late
++ * (a warm kexec handoff, a slow stick, a port that only answers after the
++ * first hub reset). So: the loop runs FOREVER, at 250 ms while the device
++ * is missing, and the MAGENTA "no device" verdict is painted once at the
++ * 20 s mark as a STATUS report rather than an exit. If the device shows up
++ * at any later moment, the verdict is repainted from a real FOUND write.
+  * ---------------------------------------------------------------------- */
+ static int rex_sticklog_thread(void *arg)
+ {
+ 	unsigned int waited;
+ 
+-	for (waited = 0; waited <= REX_STICKLOG_WAIT_MS; waited += 250) {
++	for (waited = 0; ; waited += 250) {
+ 		if (!rex_sl_bdev) {
+ 			int err = rex_sticklog_open();
+ 
+ 			if (!err) {
+-				/* First successful open: prove the write path
+-				 * IMMEDIATELY rather than waiting for the next
+-				 * boot event, so a broken logger is on the panel
+-				 * within a second of the device appearing. This
+-				 * is the single most important write in the
+-				 * whole feature: it is the difference between
+-				 * "CYAN, logging confirmed" and "no idea".
++				/*
++				 * First successful open. Two records, in
++				 * order, so the stick answers both halves of
++				 * "when did it appear" and "does the write
++				 * path work":
++				 *
++				 *   FOUND - the partition appeared (jiffies
++				 *           stamped by the open path), i.e.
++				 *           WHEN, to within one 250 ms poll.
++				 *   VERDICT- a real verified write, i.e. the
++				 *           CYAN proof that logging works.
+ 				 *
+ 				 * Note the ORDER: emit() first, verdict set
+-				 * only if the write verified. Setting the verdict
+-				 * on the strength of a successful open() alone
+-				 * would paint CYAN for a device that then fails
+-				 * every write. */
++				 * only if the write verified. Setting the
++				 * verdict on the strength of a successful
++				 * open alone would paint CYAN for a device
++				 * that then fails every write.
++				 */
++				if (!rex_sl_found_written) {
++					if (rex_sticklog_emit(REX_SL_K_FOUND,
++							      0xFF,
++						      "device-found",
++						      0, 0) == 0)
++						rex_sl_found_written = 1;
++				}
+ 				if (rex_sticklog_emit(REX_SL_K_VERDICT, 0xFF,
+ 						      "device-open", 0, 0) == 0) {
+ 					rex_sl_verdict = REX_SL_V_OK;
+ 					pr_info("rex_sticklog: FIRST VERIFIED WRITE, logging enabled\n");
+ 				}
+ 				rex_sticklog_paint_verdict();
+-				waited = 0;	/* device found: stop timing out */
++				/* v85: the stages that fired before the device
++				 * existed are waiting in RAM. */
++				rex_sticklog_flush_pending();
++				waited = 0;/* device found: restart the clock
++					     * so the heartbeat cadence and the
++					     * verdict timing stay sane */
+ 			} else if (err != -EINVAL) {
+ 				/* "not there yet", not a refusal. Do not spam. */
+ 				if (!rex_sl_first_fail_j)
+ 					rex_sl_first_fail_j = jiffies;
+ 			}
+ 		}
++		/* v94: a die/panic record queued from a context that cannot do
++		 * I/O (RCU softirq, IRQs off) is written HERE, in process
++		 * context, before the heartbeat so it keeps its own timestamp. */
++		rex_sticklog_flush_died();
++		/* v94: every 10 s, say whether the pet timer is still running
++		 * and whether the micom is still acking. */
++		rex_sticklog_petstat();
+ 		rex_sticklog_heartbeat();
+ 		if (!rex_sl_bdev && !rex_sl_nosda_painted &&
+ 		    waited >= REX_STICKLOG_WAIT_MS) {
+ 			/* 20 s and no device. Paint the "no device" verdict so
+ 			 * the user is told the bus never came up, rather than
+-			 * seeing the green kernel log and guessing. */
++			 * seeing the green kernel log and guessing. The loop
++			 * CONTINUES (v79): a late-appearing stick still gets
++			 * logged, and the verdict is repainted then. */
+ 			rex_sl_verdict = REX_SL_V_NODEV;
+ 			rex_sl_nosda_painted = 1;
+ 			rex_sticklog_paint_verdict();
+-			pr_err("rex_sticklog: %s never appeared after %u ms - no log written\n",
++			pr_err("rex_sticklog: %s not found after %u ms - still retrying\n",
+ 			       rex_sticklog_dev, REX_STICKLOG_WAIT_MS);
+-			break;
+ 		}
+ 		msleep(250);
+ 	}
+-	/* The device is deliberately NOT closed here. Once it is open the
+-	 * 250 ms pet timer heartbeats through the same bdev, so closing it
+-	 * from this thread would pull the device out from under the timer
+-	 * mid-write. There is no hot-unplug path on this board and the
+-	 * kernel's lifetime ends this logger's lifetime anyway. */
++	/* Unreachable. The device is deliberately NOT closed here either:
++	 * once it is open the 250 ms pet timer heartbeats through the same
++	 * bdev, so closing it from this thread would pull the device out
++	 * from under the timer mid-write. There is no hot-unplug path on
++	 * this board and the kernel's lifetime ends this logger's lifetime
++	 * anyway. */
+ 	return 0;
+ }
+ 
+@@ -622,38 +925,245 @@
+  * device is not there: one NULL test and one pointer walk. */
+ void rex_sticklog_stage(u8 stage_id, const char *name)
+ {
++	unsigned long flags;
++	unsigned int slot, i;
++
+ 	if (!rex_sticklog_on)
+ 		return;
+-	if (!rex_sl_bdev)
+-		return;		/* nothing to write to yet; the kthread retries */
+-	rex_sticklog_emit(REX_SL_K_STAGE, stage_id, name, 0, 0);
++
++	if (rex_sl_bdev) {
++		rex_sticklog_emit(REX_SL_K_STAGE, stage_id, name, 0, 0);
++		return;
++	}
++
++	/*
++	 * v85: the device is not open yet - QUEUE instead of dropping. This may
++	 * be reached with IRQs off (rex_rebootat_hit from an early atomic
++	 * path), so take the lock with irqsave and do NO I/O here.
++	 */
++	spin_lock_irqsave(&rex_sl_pend_lock, flags);
++	if (rex_sl_pend_cnt < REX_SL_PEND) {
++		slot = (rex_sl_pend_head + rex_sl_pend_cnt) % REX_SL_PEND;
++		rex_sl_pend_cnt++;
++	} else {
++		/* Full: overwrite the oldest. 24 slots for ~15 stages, so this
++		 * should never happen; if it does, the newest wins. */
++		slot = rex_sl_pend_head;
++		rex_sl_pend_head = (rex_sl_pend_head + 1) % REX_SL_PEND;
++	}
++	rex_sl_pend[slot].id = stage_id;
++	rex_sl_pend[slot].jif = jiffies;
++	for (i = 0; i < 15 && name && name[i]; i++)
++		rex_sl_pend[slot].nm[i] = name[i];
++	for (; i < 16; i++)
++		rex_sl_pend[slot].nm[i] = 0;
++	spin_unlock_irqrestore(&rex_sl_pend_lock, flags);
+ }
+ 
++/* v85: called by the logger kthread right after a successful open, in
++ * process context with IRQs on (emit does I/O and sleeps). Emits the queued
++ * pre-open stages in the order they fired. */
++static void rex_sticklog_flush_pending(void)
++{
++	struct rex_sl_pend_rec batch[REX_SL_PEND];
++	unsigned long flags;
++	unsigned int i, n;
++
++	spin_lock_irqsave(&rex_sl_pend_lock, flags);
++	n = rex_sl_pend_cnt;
++	for (i = 0; i < n; i++)
++		batch[i] = rex_sl_pend[(rex_sl_pend_head + i) % REX_SL_PEND];
++	rex_sl_pend_head = 0;
++	rex_sl_pend_cnt = 0;
++	spin_unlock_irqrestore(&rex_sl_pend_lock, flags);
++
++	for (i = 0; i < n; i++) {
++		rex_sl_jif_override = batch[i].jif;
++		rex_sticklog_emit(REX_SL_K_STAGE, batch[i].id, batch[i].nm,
++				  0, 0);
++	}
++	rex_sl_jif_override = 0;
++	if (n)
++		pr_info("rex_sticklog: flushed %u queued pre-open stage(s)\n", n);
++}
++
++/* v84 diagnostic: where the boot CPU is inside do_initcalls() (init/main.c). */
++extern u8 rex_initcall_level;
++extern u8 rex_initcall_idx;
++
+ /* Called from the 250 ms rex_wdog_timer_fn(). Throttled to 1 Hz. */
+ void rex_sticklog_heartbeat(void)
+ {
++	char nm[16];
++
+ 	if (!rex_sticklog_on || !rex_sl_bdev)
+ 		return;
+ 	if (jiffies - rex_sl_hb_jiffies <
+ 	    msecs_to_jiffies(REX_STICKLOG_HB_MS))
+ 		return;
+ 	rex_sl_hb_jiffies = jiffies;
+-	rex_sticklog_emit(REX_SL_K_HB, 0xFF, "heartbeat", 0, 0);
++	/* v84: name the level/initcall in progress so the LAST heartbeat of a
++	 * hung boot says which initcall the boot CPU never returned from. */
++	snprintf(nm, sizeof(nm), "hb l%u.%02u",
++		 (unsigned)rex_initcall_level, (unsigned)rex_initcall_idx);
++	rex_sticklog_emit(REX_SL_K_HB, 0xFF, nm, 0, 0);
+ }
+ 
+ /* The last word. Called from panic() and die() before they hold the screen.
+  * Best effort and deliberately short: a panic that hangs here would replace
+  * a readable coloured screen with a blank one, which is a worse outcome than
+- * losing the last record. */
++ * losing the last record.
++ *
++ * v79: panic() calls this AFTER local_irq_disable(), so the emit() IRQ
++ * guard makes this a no-op in exactly the case where doing I/O would hang
++ * the box: the record is counted (rex_sl_noirq_skipped) and shown on the
++ * panel and in the next heartbeat instead. die() calls us with IRQs on,
++ * so an oops still gets its record on the stick. */
++/* v94: deferred die/panic record + pet-health sampling (see rex_sticklog_died). */
++static char		rex_sl_died_buf[16];
++static u8		rex_sl_died_kind;
++static unsigned long	rex_sl_died_jif;
++static int		rex_sl_died_pending;
++static unsigned int	rex_sl_petstat_cnt;
++static unsigned int	rex_sl_petstat_last;
++static u32		rex_sl_died_ctx;
++
++/* init/main.c: pet timer tick count + ucom failure counters. */
++extern unsigned int rex_pet_health(u32 *noack, u32 *mismatch);
++
++/* v94: a die/panic record is QUEUED here and written by the kthread.
++ *
++ * v93 proved the old comment wrong. The oops that painted the panel at T+242 s
++ * was a fault inside note_gp_changes(), i.e. in RCU SOFTIRQ context, where
++ * in_atomic() is true -- so emit()'s IRQ guard dropped the record and the
++ * stick ended with 25 stage records, 1689 heartbeats and NO DIE at all. The
++ * guard is still right (submit_bio_wait() cannot be used from softirq), but
++ * it was applied to the one record whose whole purpose is to survive.
++ *
++ * So: copy the string into RAM (a few stores, no allocation, no locking) and
++ * let the 250 ms kthread write it, where sleeping is legal. If this context
++ * CAN do I/O (a plain process-context oops), it is still written immediately
++ * so the record lands even if the kthread never gets another turn. */
+ void rex_sticklog_died(const char *what, u8 kind)
+ {
++	int i;
++
+ 	if (!rex_sticklog_on || !rex_sl_bdev)
+ 		return;
+-	/* No locking here beyond rex_sl_busy: panic() and die() may already
+-	 * hold spinlocks, and taking one more is a deadlock risk, while
+-	 * submit_bio_wait() from a non-atomic context is fine. The cost of
+-	 * losing the race against a concurrent heartbeat is one heartbeat. */
+-	rex_sticklog_emit(kind, 0xFF, what, 0, 0);
++	for (i = 0; i < 15 && what && what[i]; i++)
++		rex_sl_died_buf[i] = what[i];
++	for (; i < 16; i++)
++		rex_sl_died_buf[i] = 0;
++	rex_sl_died_kind = kind;
++	rex_sl_died_jif = jiffies;
++	/* v94: stamp the CONTEXT the fault happened in. v93 lost the DIE
++	 * record entirely and could not say why; these flags answer it.
++	 * Stored in the record's err field (emit() negates err_in, so a
++	 * negative value lands as a positive word on the medium):
++	 *   bit 0        always set - "this word is a die-context stamp"
++	 *   bits 1..12   preempt_count()
++	 *   bit 14       in_interrupt()
++	 *   bit 15       irqs_disabled()
++	 * irqs_disabled() or in_atomic() is the -EWOULDBLOCK guard that
++	 * swallowed v93's record; in_interrupt() additionally decides
++	 * whether die() escalates to panic() at all. */
++	rex_sl_died_ctx = 1u |
++			  (((u32)preempt_count() & 0xFFFu) << 1) |
++			  (in_interrupt() ? (1u << 14) : 0) |
++			  (irqs_disabled() ? (1u << 15) : 0);
++	rex_sl_died_pending = 1;
++	/* Best effort in this context; a failure just leaves it queued. */
++	if (!irqs_disabled() && !in_atomic()) {
++		rex_sl_jif_override = rex_sl_died_jif;
++		if (rex_sticklog_emit(kind, 0xFF, rex_sl_died_buf,
++				      -(int)rex_sl_died_ctx, 0) == 0)
++			rex_sl_died_pending = 0;
++		rex_sl_jif_override = 0;
++	}
++}
++
++/* v99: extra DIE records (LR, return addresses, task name) queued after the
++ * PC record. Same rules as rex_sticklog_died(): copy into RAM only, write
++ * now if this context can do I/O, else the kthread writes them. They are
++ * always written AFTER the main DIE record, so the stick order is
++ * die<pc>, lr<..>, bt1.., bt2.., c:<comm>. Only the first oops is kept
++ * (a second oops would otherwise overwrite the map of the first). */
++#define REX_SL_XMAX 7
++static char rex_sl_x_buf[REX_SL_XMAX][16];
++static int  rex_sl_x_n, rex_sl_x_done;
++
++static void rex_sticklog_flush_extra(void)
++{
++	if (rex_sl_died_pending)
++		return;			/* the PC record goes first */
++	while (rex_sl_x_done < rex_sl_x_n) {
++		rex_sl_jif_override = rex_sl_died_jif;
++		if (rex_sticklog_emit(7 /* REX_SL_K_DIE */, 0xFF,
++				      rex_sl_x_buf[rex_sl_x_done], 0, 0) != 0) {
++			rex_sl_jif_override = 0;
++			return;		/* retried by the kthread */
++		}
++		rex_sl_jif_override = 0;
++		rex_sl_x_done++;
++	}
++}
++
++void rex_sticklog_died_extra(const char *what)
++{
++	int i;
++
++	if (!rex_sticklog_on || !rex_sl_bdev || rex_sl_x_n >= REX_SL_XMAX)
++		return;
++	for (i = 0; i < 15 && what && what[i]; i++)
++		rex_sl_x_buf[rex_sl_x_n][i] = what[i];
++	for (; i < 16; i++)
++		rex_sl_x_buf[rex_sl_x_n][i] = 0;
++	rex_sl_x_n++;
++	if (!irqs_disabled() && !in_atomic())
++		rex_sticklog_flush_extra();
++}
++
++/* v94: write a queued die/panic record. Kthread context only. */
++static void rex_sticklog_flush_died(void)
++{
++	if (rex_sl_died_pending) {
++		rex_sl_jif_override = rex_sl_died_jif;
++		if (rex_sticklog_emit(rex_sl_died_kind, 0xFF, rex_sl_died_buf,
++				      -(int)rex_sl_died_ctx, 0) == 0)
++			rex_sl_died_pending = 0;
++		rex_sl_jif_override = 0;
++	}
++	rex_sticklog_flush_extra();	/* v99 */
++}
++
++/* v94: pet health, one record every 10 s (40 kthread loops of 250 ms).
++ *
++ * Format: "pet<noack>/<mismatch>/<ticks>" - the counters that say WHY the
++ * pet failed come FIRST, because the name field is 15 chars and snprintf
++ * truncates. A starved micom shows as a climbing noack/mismatch, and those
++ * must never be the digits that get cut. <ticks> is how many times the
++ * 250 ms pet timer fired since the last record (~40 when healthy, 0 when
++ * the timer itself stopped) and is the only field allowed to lose digits,
++ * in the pathological case of a >250 s gap - where its exact value no
++ * longer matters, because the gap is the finding.
++ *
++ * Healthy: "pet0/0/40". Climbing noack with ticks still 40 means the timer
++ * fires but the micom stops answering - that is the micom reset.
++ */
++static void rex_sticklog_petstat(void)
++{
++	char nm[16];
++	u32 noack = 0, mismatch = 0;
++	unsigned int t;
++
++	if (++rex_sl_petstat_cnt < 40)
++		return;
++	rex_sl_petstat_cnt = 0;
++	t = rex_pet_health(&noack, &mismatch);
++	snprintf(nm, sizeof(nm), "pet%u/%u/%u",
++		 noack, mismatch, t - rex_sl_petstat_last);
++	rex_sl_petstat_last = t;
++	rex_sticklog_emit(REX_SL_K_HB, 0xFF, nm, 0, 0);
+ }
+ 
+ /* Start the retry thread. A late_initcall so kthread infrastructure and the
+--- a/net/wireless/core.c
++++ b/net/wireless/core.c
+@@ -768,6 +768,25 @@
+ {
+ 	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
+ 
++	/* v100 (Rex): v93..v99 all oopsed here. The MT7668 probe fails and its
++	 * error unwind calls wiphy_unregister(); wiphy_regulatory_deregister()
++	 * then kfree_rcu()s a bad regd pointer (__call_rcu+0x24, mapped by the
++	 * v99 crash map). rdev is kzalloc'd, so list.next == NULL means
++	 * wiphy_register() never ran; list.prev == LIST_POISON2 means this
++	 * wiphy was already unregistered once. Either way there is nothing to
++	 * tear down: log it (dmesg + stick) and return, so the kernel survives
++	 * and /init can write the driver's own error log to the stick. */
++	if (!rdev->list.next || rdev->list.prev == LIST_POISON2) {
++		extern void rex_sticklog_stage(u8 stage_id, const char *name);
++
++		pr_err("rex: wiphy_unregister on %s wiphy %p - skipped\n",
++		       rdev->list.next ? "already-unregistered" : "never-registered",
++		       wiphy);
++		rex_sticklog_stage(0xEE, rdev->list.next ? "wiphy-guard2"
++							 : "wiphy-guard0");
++		return;
++	}
++
+ 	wait_event(rdev->dev_wait, ({
+ 		int __count;
+ 		rtnl_lock();
+--- a/net/wireless/reg.c
++++ b/net/wireless/reg.c
+@@ -193,6 +193,14 @@
+ {
+ 	if (!r)
+ 		return;
++	/* rex v102: a driver may point wiphy->regd at a static (module rodata)
++	 * regdomain; kfree_rcu on it writes rcu_head into read-only memory and
++	 * oopses (MT7668 probe-fail unwind, 0xffffffbffc09fa20). Only slab
++	 * memory can be freed. */
++	if (!virt_addr_valid(r)) {
++		pr_warn("rex: rcu_free_regdom skips non-slab regd %p\n", r);
++		return;
++	}
+ 	kfree_rcu((struct ieee80211_regdomain *)r, rcu_head);
+ }
+ 

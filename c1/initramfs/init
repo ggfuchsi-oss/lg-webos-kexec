@@ -1,0 +1,715 @@
+#!/bin/busybox sh
+# RexOS-C1 /init — bring up wifi and a telnet shell on our own kernel.
+# The micom watchdog is pet by the KERNEL (rex_wdog_timer_fn), so userspace has
+# all the time it needs. Binaries are stock webOS arm32 (kernel has CONFIG_COMPAT).
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+# --- task 304: progress marks on the USB stick ----------------------------
+# One 512-byte sector per step, starting at 1.5 MiB (sector 3072). The kernel
+# logger owns 1 MiB..1.5 MiB, so nothing collides. Raw dd: no mount, no
+# filesystem, no kernel involvement - the write either reaches the device or
+# it does not. After a reset, dd the region back on stock and the LAST sector
+# holding a MARK line names the step /init was in when the board went away.
+# The kernel heartbeat brackets the death to 250 ms; this names the step.
+#
+# Every tool is called as /bin/busybox <applet>: at this point in the boot
+# PATH has no applet symlinks yet (they are created from --list further
+# down), which is exactly the trap that made the old pet loop land its first
+# write ~3 s late.
+#
+# task 306: DEFINE THIS FIRST and mark BEFORE the mounts. v85 proved the
+# kernel reaches preinit and hands control to /init, yet held ZERO marks -
+# so /init died in the five mount commands, before the old `mark mounts`.
+# A mark per mount names which one. The kvget() below also had the same
+# PATH trap: plain `cat`/`tr`/`grep`/`tail`/`cut` do not exist until the
+# --install further down, so CMDLINE was empty and EVERY cmdline knob
+# (rex_rebootat=init included) silently read as unset. All explicit now.
+MARKSECT=3072
+markn=0
+mark() {
+	markn=$((markn + 1))
+	# task 308: v97 lost marks 1..11 and 101..111 - everything written before
+	# the stick started accepting writes, i.e. the first ~30 s of /init was
+	# blind, and `dd` fails silently so nothing said so. So every mark is ALSO
+	# appended to /marks.log: the initramfs rootfs is a ramfs, always writable,
+	# and needs no mount. replay_marks() below pushes the whole log to the
+	# stick as soon as it takes writes. Idempotent: a mark that already landed
+	# is rewritten with the same bytes at the same sector.
+	UP=$(/bin/busybox cut -d' ' -f1 /proc/uptime 2>/dev/null)
+	TXT="MARK $(/bin/busybox printf '%02d' "$markn") $* up=$UP"
+	/bin/busybox printf '%s|%s\n' "$((MARKSECT + markn))" "$TXT" >> /marks.log 2>/dev/null
+	# task 305: with devtmpfs mounted the node appears by itself, but if that
+	# mount fell back to tmpfs - or the device registered after this mark - the
+	# node is missing and every mark below silently vanishes. That is exactly
+	# what v81 looked like: 0 marks, while the KERNEL logger found the same
+	# device at 4.17 s. Creating the node costs nothing: a write to it fails
+	# harmlessly while the block device is not registered yet.
+	[ -b /dev/sda1 ] || /bin/busybox mknod /dev/sda1 b 8 1 2>/dev/null
+	[ -b /dev/sda1 ] || return 0
+	/bin/busybox printf 'MARK %02d %s up=%s\n' "$markn" "$*" \
+		"$(/bin/busybox cut -d' ' -f1 /proc/uptime 2>/dev/null)" \
+		| /bin/busybox dd of=/dev/sda1 bs=512 \
+			seek=$((MARKSECT + markn)) conv=sync,notrunc 2>/dev/null
+	return 0
+}
+# task 308: push /marks.log to the stick as soon as /dev/sda1 takes writes.
+# Returns 0 only when every buffered mark landed; the loop below retries
+# every second until then. Sectors are fixed per mark number, so replaying
+# is idempotent and can never clobber a newer mark.
+replay_marks() {
+	[ -s /marks.log ] || return 0
+	[ -b /dev/sda1 ] || /bin/busybox mknod /dev/sda1 b 8 1 2>/dev/null
+	[ -b /dev/sda1 ] || return 1
+	while IFS='|' read -r sect txt; do
+		[ -n "$sect" ] || continue
+		/bin/busybox printf '%s\n' "$txt" \
+			| /bin/busybox dd of=/dev/sda1 bs=512 seek=$sect conv=sync,notrunc 2>/dev/null \
+			|| return 1
+	done < /marks.log
+	return 0
+}
+mark init-start
+
+# --- core mounts (task 306) ---
+# The stock webOS busybox has NO mount applet (263 applets, zero `mount`,
+# zero `umount`, and NO --install either). Every `busybox mount` line here
+# had always failed, on QEMU and on the TV alike: /proc and /sys never
+# existed, so /proc/cmdline, /proc/usercalls, /proc/rexpaint, wpa_supplicant,
+# udhcpc and dropbear were all running on sand. /rexmount is a 2 KB static
+# aarch64 helper that does the mount(2) syscalls directly.
+/rexmount
+mark mounts
+# /bin/busybox sleep, NOT bare sleep: the applet symlinks are only created at
+# the --install below, so bare `sleep` fails here and the retry loop would
+# spin at full speed, forking a failed dd against /dev/sda1 thousands of times
+# a second - competing with the USB enumeration it is waiting for. The bound
+# stops it after 120 s if the stick never appears at all.
+(
+	i=0
+	while ! replay_marks; do
+		/bin/busybox sleep 1
+		i=$((i + 1))
+		[ $i -ge 120 ] && break
+	done
+	# The device starts accepting writes right around the dmesg dump
+	# (v97: mark 112 at up=30.12 landed, 101..111 did not), so a few more
+	# passes catch any mark whose own dd lost that race.
+	i=0
+	while [ $i -lt 10 ]; do
+		/bin/busybox sleep 2
+		replay_marks
+		i=$((i + 1))
+	done
+) &
+
+# --- knobs, read off the kernel cmdline (same names as the kernel early_params)
+CMDLINE=$(/bin/busybox cat /proc/cmdline 2>/dev/null)
+# tail -1, not head -1: the kernel's own early_param() keeps the LAST value of
+# a repeated parameter, so /init has to agree with it. With head -1, a cmdline
+# carrying `rex_sticklog=1 ... rex_sticklog=0` would turn the logger OFF in the
+# kernel and leave it ON here.
+kvget() { echo "$CMDLINE" | /bin/busybox tr ' ' '\n' | /bin/busybox grep "^$1=" | /bin/busybox tail -1 | /bin/busybox cut -d= -f2; }
+PET=$(kvget rex_pet);      [ -n "$PET" ] || PET=0
+USECALLS=$(kvget rex_usercalls); [ -n "$USECALLS" ] || USECALLS=auto
+mark knobs
+
+# --- rex_rebootat=init : the display-free progress channel's last stage.
+# Every other stage resets the board from inside the kernel; this one proves
+# that /init itself started, which is a different question from the kernel's
+# `preinit` stage (handed control to /init). /rexreset is a static aarch64
+# helper that issues the same PSCI 0.2 SYSTEM_RESET stock's reboot uses.
+[ "$(kvget rex_rebootat)" = init ] && /rexreset 2>/dev/null
+mark rebootat-checked
+
+# --- userspace watchdog pet: OPT-IN, DEFAULT OFF (task 304) ---------------
+# This block used to run unconditionally, and it is what killed every fire
+# from v77 on. Two bugs, fatal together:
+#
+#   1. it started at seq=0, so its first write was 0xFACE0001 while the
+#      KERNEL's pet timer had already advanced the micom doorbell to
+#      ~0xFACE25xx (the kernel seeds from the live register - the v44 fix).
+#      The micom reads that as the counter going BACKWARDS and resets the
+#      board: exactly the failure the kernel comment warns about.
+#   2. `devmem` did not exist yet. /bin holds only busybox and the applet
+#      symlinks are created further down by `busybox --install -s /bin`, so
+#      the loop spun as a harmless no-op and the rollback landed the moment
+#      the symlinks appeared - which is why the board died at ~5 s with the
+#      kernel healthy: no panic, no oops, no green/blue paint.
+#
+# The kernel pets from its 250 ms timer with a seeded monotonic counter, so
+# userspace does not need to pet at all. rex_userpet=1 turns this back on for
+# an A/B; when on it CONTINUES the live counter (read it, add one, write it
+# back) so it can never write a value lower than the kernel last wrote.
+# Everything else (SoC TC block 0xFE0622xx, micom CTRL/EMCU IRQ pokes) is the
+# v46/v69 recipe that faulted - only with rex_pet=2 / rex_pet=3.
+USERPET=$(kvget rex_userpet); [ -n "$USERPET" ] || USERPET=0
+if [ "$USERPET" != 0 ]; then
+(
+  while :; do
+    LIVE=$(devmem 0xf0004204 32 2>/dev/null)
+    if [ -n "$LIVE" ]; then
+      seq=$(( ((LIVE & 0xFFFF) + 1) & 0xFFFF ))
+      devmem 0xf0004204 32 $(( 0xFACE0000 | seq )) 2>/dev/null
+    fi
+    if [ "$PET" -ge 2 ] 2>/dev/null; then
+      devmem 0xFE062204 32 0xa5          2>/dev/null  # SoC TC unlock
+      devmem 0xFE062210 32 0x0FFFFFFF   2>/dev/null  # SoC TC overflow max
+      devmem 0xFE062208 32 0x01         2>/dev/null  # SoC TC kick
+      devmem 0xFE060500 32 0x01000605   2>/dev/null  # micom CMD (SCPU->8051 wr)
+      devmem 0xFE060504 32 0xB1         2>/dev/null  # micom DATA 0xB1
+    fi
+    if [ "$PET" -ge 3 ] 2>/dev/null; then
+      devmem 0xFE060574 32 0x0000FFFF   2>/dev/null  # micom CTRL trigger
+      devmem 0xFE06045C 32 0x03         2>/dev/null  # EMCU INT_EN2
+      devmem 0xFE060458 32 0x03         2>/dev/null  # EMCU INT2
+    fi
+    sleep 0.1
+  done
+) &
+fi
+
+# --- install busybox applet symlinks so plain command names work ---
+# task 306: --install is NOT compiled into this busybox (exit 127,
+# "--install: applet not found"), so no symlink ever existed and every
+# plain-name call in this script (grep, sleep, sed, seq, insmod, ...)
+# failed with "not found". Build the links from --list instead.
+/bin/busybox mkdir -p /dev/pts /var/run/wpa_supplicant
+for a in $(/bin/busybox --list); do
+	[ -e "/bin/$a" ] || /bin/busybox ln -s /bin/busybox "/bin/$a" 2>/dev/null
+done
+mark applets
+
+echo "== RexOS-C1: userspace up, bringing wifi online ==" > /dev/console
+mark userspace-up
+
+# --- start the USB host controllers, the way stock webOS does ---------------
+# lg115x_init_usb() (which creates the ehci/ohci/dwc2 platform devices) sits in
+# the LG "USB" user-initcall group and only runs when something writes the group
+# name to /proc/usercalls, or when the cmdline has `nouserinit`. With
+# nouserinit the kernel already did it - writing again is harmless but the file
+# only exists after the kernel's device_initcall ran, so do it here when the
+# cmdline did NOT ask for nouserinit. MUST happen before insmod.
+/proc/cmdline 2>/dev/null | grep -q nouserinit || {
+	if [ -w /proc/usercalls ]; then
+		echo USB > /proc/usercalls 2>/dev/null && \
+			echo "== RexOS-C1: user-initcall group USB started ==" > /dev/console
+	fi
+}
+
+# --- task 41 (v77): write the kernel log to a USB stick ----------------------
+# Three channels for the crash log died before this: 0x34000000 is undecodable
+# by the SoC (a store there is a synchronous external abort, i.e. die()), RAM
+# mirrors are overwritten by stock's boot, and the stage beacons had no proven
+# sink. A USB stick works, and this runs in USERSPACE, where a write is an
+# ordinary write to an ordinary file - none of the failure modes above.
+#
+# Everything is best-effort and in a background subshell: a logger that stops
+# the boot is worse than no logger. Not one command below is allowed to be
+# fatal, and the boot path below this block never waits for any of it.
+#
+#   rex_sticklog=0|1    off / on (default 1)
+#   rex_logdev=<path>   block device to write            (default /dev/sda1)
+#   rex_logoff=<bytes>  byte offset inside it            (default 0)
+#   rex_logmax=<bytes>  hard cap, then stop              (default 8388608)
+#   rex_logwait=<secs>  how long to wait for the device  (default 20)
+#
+# RAW, not a filesystem. Our busybox 1.29.3 has NO mkfs.vfat (only
+# mkfs.minix) and no mtools, so a FAT target would mean shipping a mkfs and
+# destroying whatever is on the stick. Raw has no metadata to corrupt, no
+# driver to be missing, no mount syscall, and a torn write can only damage the
+# tail - which the header's byte count makes detectable.
+#
+# The panel is the control, because three dead channels taught us that "no log"
+# is the answer to every failure mode. /proc/rexpaint (init/main.c) is the same
+# proven paint path as the green usblog; first byte picks the colour:
+#   C cyan   = the logger is alive (searching, or writing)
+#   Y yellow = the logger FAILED (no device, or the write did not read back)
+# task 304: this USERSPACE logger is superseded by the in-kernel one
+# (init/rex_sticklog.c, proven on the TV in v80) and is now OPT-IN, because
+# its default offset is 0 - i.e. LBA 0 of sda1, the FAT16 boot sector. The
+# only reason it never destroyed the stick is that every fire since v77 died
+# before reaching it. The kernel logger owns 1 MiB..1.5 MiB and needs no
+# mount, no device node and no userspace at all. rex_uslog=1 brings it back.
+STICKLOG=$(kvget rex_uslog); [ -n "$STICKLOG" ] || STICKLOG=0
+
+rex_paint() { printf '%s' "$*" > /proc/rexpaint 2>/dev/null; }
+
+if [ "$STICKLOG" = 1 ] || [ "$STICKLOG" = on ]; then
+(
+	DEV=$(kvget rex_logdev);  [ -n "$DEV" ]  || DEV=/dev/sda1
+	OFF=$(kvget rex_logoff);  [ -n "$OFF" ]  || OFF=0
+	MAX=$(kvget rex_logmax);  [ -n "$MAX" ]  || MAX=8388608
+	WAIT=$(kvget rex_logwait);[ -n "$WAIT" ] || WAIT=20
+	BN=${DEV##*/}
+	BLK=4096
+	SRC=/tmp/rexlog.txt
+	HDR=/tmp/rexhdr.txt
+	POS=$OFF			# byte cursor on the stick; the payload
+					# starts at PSTART, never at $OFF
+	PSTART=$((OFF + BLK))		# the header owns the first whole BLOCK
+	SRCM=0				# bytes of $SRC already flushed
+	UP0=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)
+	SLIP=0
+	HRDY=0				# write permit; wrhdr() is a no-op until 1
+
+	slog() { echo "$@" >> "$SRC" 2>/dev/null; }
+	elog() { echo "$@" > /dev/console; slog "$@"; }
+
+	# header = the first block at $OFF, rewritten after every flush: a
+	# readback that only manages the first sector still says how far the
+	# logger got. The PAYLOAD starts at PSTART, one block later, so the two
+	# can never overwrite each other (the first 512 bytes of the log used to
+	# be eaten by the header - found by the harness, not by the TV).
+	#
+	# HRDY is the write permit. It is 0 until the device has passed EVERY
+	# check below (exists, is a partition node, is not sda2, offset aligned),
+	# and wrhdr() writes NOTHING while it is 0. That matters: a refusal that
+	# still wrote its 512-byte header to the device it had just refused
+	# would put a v77 header on top of the user's partition table.
+	wrhdr() {
+		[ "$HRDY" = 1 ] || return 0
+		{
+			echo "REXUSLOG v77 raw-usb-dmesg"
+			echo "STATUS  $1"
+			echo "DEV     $DEV (offset $OFF, cap $MAX)"
+			echo "PAYLOAD $((POS - PSTART)) bytes written at $PSTART"
+			echo "CONSUMED $SRCM bytes of $SRC"
+			echo "UPTIME  $(cut -d' ' -f1 /proc/uptime 2>/dev/null) (start $UP0)"
+			echo "SOURCE  $SLIP"
+			echo "CMDLINE $CMDLINE"
+		} > "$HDR" 2>/dev/null
+		dd if="$HDR" of="$DEV" bs=512 count=1 seek=$((OFF / 512)) conv=notrunc,sync 2>/dev/null
+	}
+	# a refusal, reported the only way that is safe: in the RAM log and on
+	# the panel. Never on the device.
+	refuse() {
+		elog "== RexOS-C1: USB LOG FAIL - $1 =="
+		slog "---- LOG REFUSED: $1 (nothing was written to $DEV) ----"
+		rm -f "$HDR" 2>/dev/null
+		rex_paint "Y|REX USBLOG FAIL|$2|NOTHING WRITTEN TO $BN"
+	}
+
+	elog "== RexOS-C1: USB stick logger starting (dev=$DEV) =="
+	{ echo "---- REXOS-C1 v77 USB LOG BEGINS ----"
+	  echo "uptime at start: $UP0"
+	  echo "cmdline: $CMDLINE"
+	  echo "target: $DEV offset $OFF cap $MAX"; } >> "$SRC"
+	wrhdr STARTING
+	sync
+
+	# dd writes whole blocks, so a payload that does not start on a block
+	# boundary would eat into whatever sits just below OFF. Refuse rather
+	# than round: a wrong offset on a user's stick is not recoverable.
+	if [ $((OFF % BLK)) -ne 0 ]; then
+		refuse "offset $OFF is not a multiple of $BLK" "OFFSET $OFF NOT ALIGNED"
+		exit 0
+	fi
+
+	# ---- wait for the device, loudly, on the panel -------------------------
+	# Rung 3 of the panel ladder, and the one that answers "did /init run at
+	# all?": the kernel's own paints are red REX OS and the grey+green log,
+	# so a dark panel saying the logger has started is unambiguously USERSPCACE
+	# being alive. If the panel never leaves the green log, the kernel died
+	# before /init and the stick is empty for a reason that has nothing to do
+	# with the stick.
+	rex_paint "K|REX USBLOG STARTED|WAITING FOR $BN|UPTIME ${UP0:-?}S"
+	t=0
+	while [ ! -b "$DEV" ] && [ "$t" -lt "$WAIT" ]; do
+		t=$((t + 1))
+		[ $((t % 3)) -eq 0 ] && \
+			rex_paint "C|REX USBLOG|SEARCHING ${t}S - NO $BN"
+		sleep 1
+	done
+
+	if [ ! -b "$DEV" ]; then
+		{ echo "---- LOG FAILED: $DEV never appeared after ${WAIT}s ----"
+		  echo "usb platform devices:"; ls /sys/bus/platform/devices 2>/dev/null | grep -i 'ehci\|ohci\|dwc\|usb'
+		  echo "usb bus devices:"; ls /sys/bus/usb/devices 2>/dev/null
+		  echo "block devices:"; ls /sys/block 2>/dev/null
+		  echo "scsi hosts:"; ls /sys/class/scsi_host 2>/dev/null; } >> "$SRC"
+		refuse "$DEV never appeared (${WAIT}s)" "NO $BN AFTER ${WAIT}S"
+		exit 0
+	fi
+
+	# ---- refuse anything that is not a partition node ----------------------
+	# /dev/sda is the WHOLE stick: writing it can run straight into sda2,
+	# which holds the user's LG firmware dump. Only ever take /dev/sdXN.
+	# sda2 is refused outright as well.
+	case "$BN" in
+	sd[a-z][0-9]*) : ;;
+	*) refuse "$DEV is not a /dev/sdXN partition node" "$DEV NOT A PARTITION"
+	   exit 0 ;;
+	esac
+	if [ "$BN" = sda2 ]; then
+		refuse "sda2 holds the LG firmware dump" "SDA2 IS THE FIRMWARE DUMP"
+		exit 0
+	fi
+	if [ ! -e "/sys/class/block/$BN/partition" ]; then
+		refuse "$BN has no sysfs partition node" "NO PARTITION NODE FOR $BN"
+		exit 0
+	fi
+	# every check passed: from here on, and only from here on, we write
+	HRDY=1
+	wrhdr APPROVED
+
+	# ---- the log source ----------------------------------------------------
+	# /proc/kmsg streams: one read() returns the whole ring and then blocks
+	# until the next record, so `cat` alone is a complete, ordered, gap-free
+	# capture of the boot log (do_syslog SYSLOG_ACTION_READ waits in
+	# wait_event_interruptible(log_wait) - kernel/printk/printk.c). It has no
+	# EOF, but do not bet the log on that: if the stream ever ends (or the
+	# node is missing, or dmesg_restrict ever gets set), fall back to polled
+	# dmesg snapshots, which duplicate text but still carry the newest lines.
+	# The flush loop re-checks the streamer every second, so a stream that
+	# DIES mid-boot is noticed rather than silently freezing the log.
+	start_poller() {
+		[ -n "$POLLER" ] && return 0
+		POLLER=1
+		SLIP="dmesg-poll"
+		elog "== RexOS-C1: kmsg stream gone, using dmesg snapshots =="
+		slog "---- falling back to polled dmesg snapshots ----"
+		(
+			while :; do
+				{
+					echo "== dmesg snapshot, uptime $(cut -d' ' -f1 /proc/uptime 2>/dev/null)s =="
+					dmesg 2>/dev/null | head -150
+				} >> "$SRC"
+				sleep 1
+			done
+		) &
+		POLPID=$!
+	}
+	cat /proc/kmsg >> "$SRC" 2>/dev/null &
+	KMPID=$!
+	trap 'kill $KMPID $POLPID 2>/dev/null' EXIT
+	sleep 2
+	if [ -s "$SRC" ] && kill -0 "$KMPID" 2>/dev/null; then
+		SLIP="kmsg-stream"
+	else
+		start_poller
+	fi
+
+	{ echo "---- device $BN appeared at uptime $(cut -d' ' -f1 /proc/uptime 2>/dev/null)s ----"
+	  echo "usb bus devices:"; ls /sys/bus/usb/devices 2>/dev/null
+	  echo "block devices:"; ls /sys/block 2>/dev/null; } >> "$SRC"
+
+	# ---- write, verify, and say so on the panel ----------------------------
+	# The header block is written once here (APPROVED above, then FOUND) and
+	# again after every payload write below. The readback deliberately checks
+	# the copy written AFTER the payload, not this one: a header that says
+	# "OK nB" and reads back as "OK nB" can only have survived the same dd
+	# path, with the same n, as the payload it follows.
+	wrhdr FOUND
+	POS=$PSTART
+	SRCM=0
+	TICK=0
+	wr=
+	while :; do
+		TICK=$((TICK + 1))
+		# v100: restart at the block that holds POS, so a partial block
+		# from the last tick is rewritten whole instead of overwritten.
+		BOFF=$(( (SRCM / BLK) * BLK ))
+		tail -c +$((BOFF + 1)) "$SRC" > /tmp/rexdelta 2>/dev/null
+		POS=$((PSTART + BOFF)); SRCM=$BOFF
+		DSZ=$(stat -c%s /tmp/rexdelta 2>/dev/null)
+		[ -n "$DSZ" ] || DSZ=0
+		LEFT=$((MAX - (POS - PSTART)))
+		[ "$LEFT" -le 0 ] && DSZ=0
+		[ "$DSZ" -gt "$LEFT" ] && head -c "$LEFT" /tmp/rexdelta > /tmp/rexdl2 && \
+			mv /tmp/rexdl2 /tmp/rexdelta && DSZ=$LEFT
+		if [ "$DSZ" -gt 0 ]; then
+			if dd if=/tmp/rexdelta of="$DEV" bs=$BLK \
+			    seek=$((POS / BLK)) conv=notrunc,sync 2>/dev/null; then
+				POS=$((POS + DSZ))
+				SRCM=$((SRCM + DSZ))
+			else
+				slog "---- dd to $DEV FAILED at offset $POS ----"
+				wrhdr WRITE-FAILED
+				rex_paint "Y|REX USBLOG FAIL|WRITE TO $BN FAILED|SEE THE STICK"
+				exit 0
+			fi
+		fi
+		sync
+
+		# header AFTER the payload, then read THAT header back. Both writes
+		# go through the same dd path, so a header that reads back with the
+		# payload byte count it was given is proof the write reached the
+		# medium and the stick is not silently discarding writes.
+		PAY=$((POS - PSTART))
+		wrhdr "OK ${PAY}B"
+		# if the kmsg stream ever dies, the log must not silently freeze:
+		# notice it here and switch to polled snapshots.
+		if [ -n "$KMPID" ] && ! kill -0 "$KMPID" 2>/dev/null; then
+			KMPID=
+			slog "---- kmsg stream ended at $(cut -d' ' -f1 /proc/uptime 2>/dev/null)s ----"
+			start_poller
+			wrhdr "OK ${PAY}B kmsg-ended"
+		fi
+		if [ -z "$wr" ] && [ "$SRCM" -gt 0 ]; then
+			if dd if="$DEV" bs=512 count=1 skip=$((OFF / 512)) 2>/dev/null | \
+			     grep -q "OK ${PAY}B"; then
+				wr=1
+				slog "---- write verified on $BN: $PAY bytes, header reads back ----"
+			else
+				slog "---- header readback from $DEV FAILED ----"
+				wrhdr READBACK-FAILED
+				rex_paint "Y|REX USBLOG FAIL|HEADER READBACK FAILED|NOTHING ON THE STICK"
+				exit 0
+			fi
+		fi
+
+		# the panel, every 3rd tick: the last word on screen is the verdict,
+		# and the uptime on it is the last time the logger was demonstrably
+		# alive. A c1_fill is ~2M fault-tolerant stores, so do not do it
+		# every second.
+		if [ $((TICK % 3)) -eq 0 ]; then
+			NOWUP=$(cut -d' ' -f1 /proc/uptime 2>/dev/null | cut -c1-4)
+			rex_paint "C|REX USBLOG OK|$((POS - PSTART)) BYTES T+${NOWUP}S|LOG RUNNING"
+		fi
+		if [ "$((POS - PSTART))" -ge "$MAX" ]; then
+			slog "---- cap $MAX reached, logger stopping (content kept) ----"
+			wrhdr "OK CAP-REACHED $MAX"
+			rex_paint "C|REX USBLOG OK|CAP $MAX REACHED|LOG COMPLETE"
+			exit 0
+		fi
+		sleep 1
+	done
+) &
+fi
+
+# --- load the MT7668 wifi driver ---
+# task 305: the v81 fire died 1.86 s after this insmod, with the kernel stick
+# logger healthy (8 heartbeats, 4.17 s -> 6.01 s) and no panic/oops paint.
+# rex_nowifi=1 skips the whole wifi bring-up, so ONE image can be fired twice:
+# with it (does the box still die at ~6 s?) and without (does it live?). That
+# separates "the MT7668 USB probe kills us" from "something else does".
+NOWIFI=$(kvget rex_nowifi); [ -n "$NOWIFI" ] || NOWIFI=0
+mark wifi-pre
+if [ "$NOWIFI" = 1 ]; then
+	echo "== RexOS-C1: rex_nowifi=1, wifi SKIPPED ==" > /dev/console
+	mark wifi-skipped
+else
+(
+	# task 307: the whole wifi branch runs in its OWN background shell with
+	# its own mark counter (markn=100 -> sector 3173+), so /init can never be
+	# held hostage by it. v94 wedged inside `ifconfig wlan0 up`; that call
+	# takes rtnl_lock in ndo_open, so in the foreground it also blocked the
+	# eth and dropbear code that came after it and the log simply ended at
+	# mark 08 with no way to say which call hung. Backgrounded, /init always
+	# reaches `ready`, and these marks still name the exact call that wedged.
+	markn=100
+
+	# What the USB core enumerated at boot, BEFORE our driver is loaded.
+	# Answers "is the MT7668 on the bus at all" (stock dmesg put 043e:3110 at
+	# 5-1, i.e. EHCI #3) and whether anything is bound to it yet.
+	for d in /sys/bus/usb/devices/*; do
+		[ -f "$d/idVendor" ] || continue
+		bd="nodrv"
+		[ -e "$d/driver" ] && bd="bound"
+		mark "usb $(/bin/busybox basename "$d") $(/bin/busybox cat "$d/idVendor"):$(/bin/busybox cat "$d/idProduct") $bd"
+	done
+
+	# v102: rex_btfirst=1 loads the stock BT driver first, as stock does: it
+	# finds the MT7668 E2, loads the ROM patch and does the WMT reset. v101
+	# showed a USB reauth alone is not enough: the first bulk IN (EP5) still
+	# times out (-110). Wait up to 15 s for its patch result in dmesg.
+	if [ "$(kvget rex_btfirst)" != 0 ]; then
+		echo "rex: insmod btmtk_usb" > /dev/kmsg 2>/dev/null
+		insmod /lib/modules/btmtk_usb.ko 2>/dev/null; rc=$?
+		mark "bt-insmod rc=$rc"
+		i=0; while [ $i -lt 15 ]; do
+			/bin/busybox dmesg | /bin/busybox grep -qE 'btmtk.*(wmt result|rom patch.*(done|finish)|probe: end|load_rom_patch.*end)' && break
+			/bin/busybox sleep 1; i=$((i + 1))
+		done
+		mark "bt-wait ${i}s"
+		/bin/busybox sleep 2
+	fi
+	# v101: rex_wifireauth=1 re-enumerates the Wi-Fi chip (USB 043e:3110)
+	# before insmod: authorized 0 -> 1. v100 showed the chip times out on the
+	# very first register read (usb_readsb -110), i.e. it is still in the
+	# state stock left it in after kexec. Logged in dmesg via /dev/kmsg.
+	if [ "$(kvget rex_wifireauth)" = 1 ]; then
+		for d in /sys/bus/usb/devices/*; do
+			[ "$(/bin/busybox cat "$d/idVendor" 2>/dev/null):$(/bin/busybox cat "$d/idProduct" 2>/dev/null)" = "043e:3110" ] || continue
+			echo "rex: reauth $d" > /dev/kmsg 2>/dev/null
+			echo 0 > "$d/authorized" 2>/dev/null; /bin/busybox sleep 1
+			echo 1 > "$d/authorized" 2>/dev/null; /bin/busybox sleep 2
+			echo "rex: reauth done rc=$?" > /dev/kmsg 2>/dev/null
+			mark "wifi-reauth $(/bin/busybox basename "$d")"
+		done
+	fi
+	insmod /lib/modules/wlan_mt7668.ko 2>/dev/null \
+		&& echo "wifi module loaded" > /dev/console
+	mark wifi-post-insmod
+
+	# v101: the WHOLE dmesg to the stick, through the same /bin/busybox dd
+	# path the marks prove. Header sector at 1 GiB (LBA 2097152), text from
+	# LBA 2097160. Rewritten every 3 s for 60 s in the background, so lines
+	# printed after insmod returns land too. Free FAT space; user OK'd the stick.
+	rex_dfull() {
+		/bin/busybox dmesg > /tmp/rexdfull 2>/dev/null
+		{ echo "=== WPA LOG ==="; /bin/busybox tail -c 200000 /tmp/wpa.log 2>/dev/null
+		  echo "=== IFCONFIG ==="; /bin/busybox ifconfig wlan0 2>&1; /bin/busybox cat /proc/net/wireless 2>&1; } >> /tmp/rexdfull
+		n=$(/bin/busybox wc -c < /tmp/rexdfull 2>/dev/null)
+		/bin/busybox dd if=/tmp/rexdfull of=/dev/sda1 bs=512 seek=2097160 \
+			conv=notrunc,sync 2>/dev/null
+		/bin/busybox printf 'REXDMESG v101 bytes=%s pass=%s up=%s\n' "$n" "$1" \
+			"$(/bin/busybox cut -d' ' -f1 /proc/uptime 2>/dev/null)" \
+			| /bin/busybox dd of=/dev/sda1 bs=512 seek=2097152 count=1 \
+			conv=sync,notrunc 2>/dev/null
+		/bin/busybox sync
+	}
+	rex_dfull 0
+# v104: paint the result on the panel via /proc/rex_screen (green = up).
+( w=0; while [ $w -lt 25 ] && [ ! -e /sys/class/net/wlan0 ]; do /bin/busybox sleep 1; w=$((w + 1)); done
+  if [ ! -e /sys/class/net/wlan0 ]; then
+	why=$(/bin/busybox dmesg | /bin/busybox grep -oE 'probe failed -?[0-9]+|Error code = -?[0-9]+|failed with error -?[0-9]+' | /bin/busybox tail -2 | /bin/busybox tr '\n' ' ')
+	echo "FFB03A00 NO WIFI|$why|WAITED ${w}S|KERNEL ALIVE" > /proc/rex_screen 2>/dev/null
+	mark "wifi-screen fail"; exit 0
+  fi
+  mac=$(/bin/busybox cat /sys/class/net/wlan0/address 2>/dev/null)
+  t=0; while [ $t -lt 130 ]; do
+	ip=$(/bin/busybox ifconfig wlan0 2>/dev/null | /bin/busybox grep 'inet ' | /bin/busybox sed 's/.*inet[: ]*//;s/ .*//')
+	stt=$(/bin/busybox grep -oE 'State: [A-Z_0-9]+ -> [A-Z_0-9]+' /tmp/wpa.log 2>/dev/null | /bin/busybox tail -1 | /bin/busybox sed 's/.*-> //')
+	bss=$(/bin/busybox grep -c 'BSS: Add new id' /tmp/wpa.log 2>/dev/null)
+	ev=$(/bin/busybox grep -oE 'CTRL-EVENT-[A-Z-]+( reason=[0-9]+)?|wpa -v rc=[0-9]+' /tmp/wpa.log 2>/dev/null | /bin/busybox tail -1)
+	if [ -n "$ip" ]; then
+		echo "FF008A3C ONLINE|IP $ip|WLAN0 $mac|$stt  NETS SEEN $bss|T ${t}S" > /proc/rex_screen 2>/dev/null
+		mark "wifi-ONLINE ip=$ip t=$t"; break
+	fi
+	echo "FF1E5AA0 WIFI UP - NO IP YET|WPA ${stt:-NOT RUNNING}|NETS SEEN ${bss:-0}|$ev|T ${t}S" > /proc/rex_screen 2>/dev/null
+	/bin/busybox sleep 3; t=$((t + 3))
+  done
+  [ -z "$ip" ] && { echo "FFB03A00 NO IP|WPA ${stt:-NOT RUNNING}|NETS SEEN ${bss:-0}|$ev|LOG ON STICK" > /proc/rex_screen 2>/dev/null; mark "wifi-noip st=$stt bss=$bss"; }
+) &
+	( k=1; while [ $k -le 45 ]; do /bin/busybox sleep 3; rex_dfull $k; k=$((k + 1)); done ) &
+
+	# usb_probe_interface() runs synchronously inside insmod and has no
+	# console, so its printk trail is invisible on the TV. Copy the tail of
+	# it onto the stick: this is what says whether the firmware loaded.
+	while read -r l; do
+		mark "dm $(/bin/busybox printf '%.170s' "$l")"
+	done <<EOF
+$(/bin/busybox dmesg 2>/dev/null | /bin/busybox grep -iE 'mt76|wlan|cfg80211|ehci|dwc|usb [0-9]|firmware|sdio|phy' | /bin/busybox tail -n 24)
+EOF
+
+	for i in 1 2 3 4 5 6 7 8; do ifconfig wlan0 >/dev/null 2>&1 && break; sleep 1; done
+	mark wifi-poll
+
+	# Bounded by hand, not with `timeout`: busybox timeout waits for its
+	# child, so a wedged ndo_open would block it exactly the same. Polling
+	# kill -0 lets us give up after 20 s and record a verdict.
+	ifconfig wlan0 up 2>/dev/null &
+	UP=$!
+	i=0
+	while [ $i -lt 20 ]; do
+		kill -0 $UP 2>/dev/null || break
+		sleep 1
+		i=$((i + 1))
+	done
+	if kill -0 $UP 2>/dev/null; then
+		mark wifi-up-HUNG
+		echo "== RexOS-C1: ifconfig wlan0 up HUNG >20 s ==" > /dev/console
+		while read -r l; do
+			mark "dm2 $(/bin/busybox printf '%.170s' "$l")"
+		done <<EOF
+$(/bin/busybox dmesg 2>/dev/null | /bin/busybox tail -n 10)
+EOF
+	else
+		mark wifi-up
+
+		# --- associate with the AP (creds from stock connman) ---
+		/usr/sbin/wpa_supplicant -v > /tmp/wpa.log 2>&1; echo "== wpa -v rc=$? ==" >> /tmp/wpa.log
+		/usr/sbin/wpa_supplicant -dd -t -i wlan0 -c /etc/wpa_supplicant.conf -D nl80211 >> /tmp/wpa.log 2>&1 &
+		echo "== wpa nl80211 pid=$! ==" >> /tmp/wpa.log
+		mark wifi-assoc
+
+		# --- DHCP ---
+		# task 306: busybox has neither `iw` nor `wpa_cli`, so the old
+		# association loop could never detect anything and just burned 15 s.
+		# udhcpc is the real test: it only gets a lease once wpa_supplicant
+		# has associated.
+		got=0
+		c=0; while [ $c -lt 20 ] && ! /bin/busybox grep -q CTRL-EVENT-CONNECTED /tmp/wpa.log 2>/dev/null; do sleep 1; c=$((c + 1)); done
+		echo "== v107 connected-wait ${c}s ==" >> /tmp/wpa.log
+		for i in $(seq 1 15); do
+			udhcpc -i wlan0 -n -q -t 4 -T 2 -s /usr/share/udhcpc/default.script >> /tmp/wpa.log 2>&1
+			[ -n "$(ifconfig wlan0 2>/dev/null | grep 'inet ')" ] && { got=1; echo "wifi DHCP OK" > /dev/console; break; }
+			sleep 1
+		done
+		mark dhcp
+
+		# The vendor module carries its own WEXT handler (gl_wext.c) as well
+		# as the cfg80211 one, and CONFIG_CFG80211_WEXT is off, so `-D wext`
+		# is a genuinely different path, not a fallback that must also fail.
+		# One retry is cheap next to another blind fire.
+		if [ "$got" = 0 ]; then
+			killall wpa_supplicant 2>/dev/null
+			sleep 1
+			echo "== wpa wext retry ==" >> /tmp/wpa.log
+			/usr/sbin/wpa_supplicant -dd -t -i wlan0 -c /etc/wpa_supplicant.conf -D wext >> /tmp/wpa.log 2>&1 &
+			mark wifi-assoc-wext
+			for i in $(seq 1 15); do
+				udhcpc -i wlan0 -n -q -t 2 -T 1 -s /usr/share/udhcpc/default.script 2>/dev/null
+				[ -n "$(ifconfig wlan0 2>/dev/null | grep 'inet ')" ] && { got=1; echo "wifi DHCP OK (wext)" > /dev/console; break; }
+				sleep 1
+			done
+			mark dhcp-wext
+		fi
+	fi
+	IP=$(ifconfig wlan0 2>/dev/null | grep 'inet ' | sed 's/.*inet[: ]*//;s/ .*//')
+	echo "== RexOS-C1 wlan0 IP: $IP ==" > /dev/console
+) &
+fi
+ifconfig lo 127.0.0.1 up 2>/dev/null
+
+# --- wired ethernet: the only link that can carry ssh today (task 306) ------
+# v94 proved the USB logger works and then /init hung between mark 08 and 09,
+# inside the wifi block. eth0 was never brought up at all, because that code
+# sat INSIDE the `else` of the rex_nowifi test: with rex_nowifi=1 the whole
+# branch is skipped. So eth0 has to be configured unconditionally, and BEFORE
+# dropbear starts listening, or there is nothing to ssh into.
+#
+# The NIC is stmmac ("snps,dwmac") at 0xc3700000 with a Sunplus 100M PHY at
+# MDIO address 1. No phy-handle is needed in the DTB: stmmac_mdio_register()
+# runs at probe, finds the ethernet-phy@01 child via of_mdiobus_register()
+# and sets plat->phy_addr = 1 when it is still -1, so stmmac_open() connects
+# to "stmmac-0:01" instead of the impossible "stmmac-0:-1".
+mark eth-pre
+ifconfig eth0 up 2>/dev/null && echo "== eth0 up ==" > /dev/console
+mark eth-up
+
+# DHCP first: stock webOS runs DHCP on this LAN, so the router already holds a
+# lease for b0:37:95:f4:44:dd and will hand the same address back. -t 3 -T 2
+# bounds each attempt to about 6 s, so a dead link can never stall /init again.
+for i in 1 2 3; do
+	udhcpc -i eth0 -n -q -t 3 -T 2 -s /usr/share/udhcpc/default.script 2>/dev/null
+	ifconfig eth0 2>/dev/null | grep -q 'inet ' && break
+done
+mark eth-dhcp
+
+# Fallback: the address stock webOS uses on this LAN. Giving ifconfig a netmask
+# also installs the on-link route, which is all an inbound ssh needs to reply.
+if ! ifconfig eth0 2>/dev/null | grep -q 'inet '; then
+	ifconfig eth0 192.168.2.30 netmask 255.255.255.0 up 2>/dev/null
+	echo "== eth0 static fallback 192.168.2.30 ==" > /dev/console
+fi
+mark eth-ip
+echo "== eth0: $(ifconfig eth0 2>/dev/null | grep 'inet ') ==" > /dev/console
+
+# --- remote shell: dropbear ---
+# task 306: busybox in this initramfs has NO `telnetd` applet (only the
+# `telnet` client), so the old `telnetd -l /bin/sh` line always failed and
+# "telnet in" was never true. dropbear is the real one.
+#   -r : reuse the TV's own ed25519 host key (no dropbearkey on the host)
+#   -s : disable password auth entirely -> pubkey only
+#   -g : and never allow password login for root anyway
+dropbear -r /etc/dropbear/dropbear_ed25519_host_key -p 22 -s -g 2>/dev/null \
+	&& echo "dropbear up on :22" > /dev/console
+mark dropbear
+
+# --- idle forever; kernel keeps the micom fed ---
+echo "== RexOS-C1 READY. ssh in. ==" > /dev/console
+mark ready
+while : ; do sleep 3600; done

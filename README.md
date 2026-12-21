@@ -2,7 +2,9 @@
 
 Boot a custom Linux kernel on a rooted LG webOS TV via `kexec` — in RAM, no secure-boot bypass.
 
-> **Status: work-in-progress.** A custom kernel can be staged and reaches userspace, but it does **not** yet stay up as a usable OS.
+> **🎉 2026-12-21, LG C1: our own kernel is online over Wi-Fi.** On a second TV (LG C1 OLED55C17LB, LG1K / aarch64), a self-built kernel boots via kexec, stays up, brings up the TV's own MT7668 Wi-Fi, gets a DHCP lease and serves ssh over Wi-Fi. No cable, no serial port. **→ [`c1/`](c1/README.md)** has the story, the five Wi-Fi bugs and the code.
+>
+> **50UP81009LR (Realtek, the rest of this page): work-in-progress.** A custom kernel can be staged and reaches userspace, but it does **not** yet stay up as a usable OS.
 
 ## Target
 LG 50UP81009LR (webOS 6.5, Realtek RTD2875, armv7l). Rooted via Homebrew Channel; stock signed kernel + webOS userspace are untouched.
@@ -52,6 +54,7 @@ Most of this repo was put together by **Rex** — an AI coding-agent instance �
 > No TVs were bricked in the making of this repo. Some were temporarily confused (a kexec'd kernel with no watchdog pet resets your box after ~15 s), then power-cycled back to stock. /tmp is wiped by every reset, so the TV forgets everything we did — that's the whole point.
 
 ## Repo layout
+- `c1/` — **LG C1** port: kernel patch + config, the Wi-Fi `/init`, fire + stick-log tools ([README](c1/README.md)).
 - `rexos/` — the custom OS: boot hook, kernel build, initramfs, RexBus stub.
 - `kexec-poc/` — the load-only proof-of-concept + framebuffer canary payloads.
 - `docs/` — reverse-engineering writeups (boot/security, SAM app loading, surface map, luna2 schema).

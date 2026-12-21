@@ -1,0 +1,7 @@
+ctrl_interface=/var/run/wpa_supplicant
+update_config=0
+
+network={
+	ssid="YOUR_SSID"
+	psk="YOUR_PASSWORD"
+}
