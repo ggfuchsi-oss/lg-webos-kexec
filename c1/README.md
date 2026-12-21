@@ -13,7 +13,7 @@ This is the second TV in this repo. The top-level README covers the 50UP81009LR
 | v104 | Wi-Fi chip wakes up: `wlanProbe: probe success` |
 | v106 | `wpa_supplicant` runs, scans, associates |
 | **v107** | **ONLINE**: DHCP lease, ping 0 % loss, ssh into our kernel **over Wi-Fi** |
-| v108 | fix for the scan oops that hit v107 after a few minutes (see below), being tested |
+| **v108** | **stable**: 4-band ABI fix, online 6+ min with no oops (v107 died at ~3-4 min) |
 
 As far as we know, this is the first time a self-built kernel has run the LG C1's own
 MT7668 Wi-Fi. There's no cable and no serial console: everything runs in RAM via
